@@ -26,8 +26,8 @@
    ```bash
    cp config.example.h config.h
    ```
-
-4. Отредактируйте `config.h`, указав ваши данные для WiFi, MQTT и NTP.
+   
+4.  переименовать `config.example.h` в `config.h` и отредактировать его, указав ваши данные для WiFi, MQTT и NTP.
 
 5. Загрузите проект на устройство через Arduino IDE или PlatformIO.
 
