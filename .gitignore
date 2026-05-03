@@ -1,5 +1,18 @@
-# Игнорировать конфигурационный файл с личными данными
+# Локальные конфигурации с секретами
 config.h
+**/config.h
 
-# MacOS system files
+# macOS
 .DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Arduino / PlatformIO артефакты
+build/
+.pio/
+*.bin
+*.elf
+*.map
+*.hex
