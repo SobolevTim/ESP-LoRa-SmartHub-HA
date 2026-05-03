@@ -220,6 +220,23 @@ const int publishRetryInterval = 500; // 500 мс между попытками 
 DynamicJsonDocument powerPublishBuffer(1024);
 DynamicJsonDocument meteoPublishBuffer(512);
 
+struct EnergyMonotonicState {
+    uint16_t deviceId;
+    bool deviceInitialized;
+    bool phaseInitialized[3];
+    float lastEnergy[3];
+};
+
+EnergyMonotonicState powerEnergyState = {
+    0,
+    false,
+    { false, false, false },
+    { 0.0f, 0.0f, 0.0f }
+};
+
+bool allowPowerEnergyBackstep = false;
+const float ENERGY_BACKSTEP_EPS_KWH = 0.001f;
+
 // ==================== ОБЪЯВЛЕНИЯ ФУНКЦИЙ ====================
 
 // Задачи FreeRTOS
@@ -520,21 +537,80 @@ void networkTask(void *pvParameters) {
                     if (lastPowerData.valid) {
                         // Копируем данные в буфер
                         powerPublishBuffer.clear();
-                        powerPublishBuffer["voltage1"] = lastPowerData.voltage[0];
-                        powerPublishBuffer["voltage2"] = lastPowerData.voltage[1];
-                        powerPublishBuffer["voltage3"] = lastPowerData.voltage[2];
-                        powerPublishBuffer["current1"] = lastPowerData.current[0];
-                        powerPublishBuffer["current2"] = lastPowerData.current[1];
-                        powerPublishBuffer["current3"] = lastPowerData.current[2];
-                        powerPublishBuffer["power1"] = lastPowerData.power[0];
-                        powerPublishBuffer["power2"] = lastPowerData.power[1];
-                        powerPublishBuffer["power3"] = lastPowerData.power[2];
-                        powerPublishBuffer["energy1"] = lastPowerData.energy[0];
-                        powerPublishBuffer["energy2"] = lastPowerData.energy[1];
-                        powerPublishBuffer["energy3"] = lastPowerData.energy[2];
-                        powerPublishBuffer["power_factor1"] = lastPowerData.powerFactor[0];
-                        powerPublishBuffer["power_factor2"] = lastPowerData.powerFactor[1];
-                        powerPublishBuffer["power_factor3"] = lastPowerData.powerFactor[2];
+
+                        if (!powerEnergyState.deviceInitialized || powerEnergyState.deviceId != lastPowerData.deviceId) {
+                            powerEnergyState.deviceInitialized = true;
+                            powerEnergyState.deviceId = lastPowerData.deviceId;
+                            for (int i = 0; i < 3; i++) {
+                                powerEnergyState.phaseInitialized[i] = false;
+                                powerEnergyState.lastEnergy[i] = 0.0f;
+                            }
+                        }
+
+                        bool phase1Available = (lastPowerData.flags & FLAG_PHASE1_ERROR) == 0;
+                        bool phase2Available = (lastPowerData.flags & FLAG_PHASE2_ERROR) == 0;
+                        bool phase3Available = (lastPowerData.flags & FLAG_PHASE3_ERROR) == 0;
+
+                        if (phase1Available) {
+                            powerPublishBuffer["voltage1"] = lastPowerData.voltage[0];
+                            powerPublishBuffer["current1"] = lastPowerData.current[0];
+                            powerPublishBuffer["power1"] = lastPowerData.power[0];
+                            float energy1 = lastPowerData.energy[0];
+                            if (!allowPowerEnergyBackstep && powerEnergyState.phaseInitialized[0] &&
+                                (energy1 + ENERGY_BACKSTEP_EPS_KWH) < powerEnergyState.lastEnergy[0]) {
+                                Serial.printf("[MQTT] Anti-backstep L1: %.3f -> %.3f (clamped)\n",
+                                             powerEnergyState.lastEnergy[0], energy1);
+                                energy1 = powerEnergyState.lastEnergy[0];
+                            }
+                            powerPublishBuffer["energy1"] = energy1;
+                            powerEnergyState.lastEnergy[0] = energy1;
+                            powerEnergyState.phaseInitialized[0] = true;
+                            powerPublishBuffer["power_factor1"] = lastPowerData.powerFactor[0];
+                        } else {
+                            powerPublishBuffer["voltage1"] = 0;
+                        }
+
+                        if (phase2Available) {
+                            powerPublishBuffer["voltage2"] = lastPowerData.voltage[1];
+                            powerPublishBuffer["current2"] = lastPowerData.current[1];
+                            powerPublishBuffer["power2"] = lastPowerData.power[1];
+                            float energy2 = lastPowerData.energy[1];
+                            if (!allowPowerEnergyBackstep && powerEnergyState.phaseInitialized[1] &&
+                                (energy2 + ENERGY_BACKSTEP_EPS_KWH) < powerEnergyState.lastEnergy[1]) {
+                                Serial.printf("[MQTT] Anti-backstep L2: %.3f -> %.3f (clamped)\n",
+                                             powerEnergyState.lastEnergy[1], energy2);
+                                energy2 = powerEnergyState.lastEnergy[1];
+                            }
+                            powerPublishBuffer["energy2"] = energy2;
+                            powerEnergyState.lastEnergy[1] = energy2;
+                            powerEnergyState.phaseInitialized[1] = true;
+                            powerPublishBuffer["power_factor2"] = lastPowerData.powerFactor[1];
+                        } else {
+                            powerPublishBuffer["voltage2"] = 0;
+                        }
+
+                        if (phase3Available) {
+                            powerPublishBuffer["voltage3"] = lastPowerData.voltage[2];
+                            powerPublishBuffer["current3"] = lastPowerData.current[2];
+                            powerPublishBuffer["power3"] = lastPowerData.power[2];
+                            float energy3 = lastPowerData.energy[2];
+                            if (!allowPowerEnergyBackstep && powerEnergyState.phaseInitialized[2] &&
+                                (energy3 + ENERGY_BACKSTEP_EPS_KWH) < powerEnergyState.lastEnergy[2]) {
+                                Serial.printf("[MQTT] Anti-backstep L3: %.3f -> %.3f (clamped)\n",
+                                             powerEnergyState.lastEnergy[2], energy3);
+                                energy3 = powerEnergyState.lastEnergy[2];
+                            }
+                            powerPublishBuffer["energy3"] = energy3;
+                            powerEnergyState.lastEnergy[2] = energy3;
+                            powerEnergyState.phaseInitialized[2] = true;
+                            powerPublishBuffer["power_factor3"] = lastPowerData.powerFactor[2];
+                        } else {
+                            powerPublishBuffer["voltage3"] = 0;
+                        }
+
+                        // Разрешение отката используется только для одного подтвержденного цикла после reset_energy
+                        allowPowerEnergyBackstep = false;
+
                         powerPublishBuffer["frequency"] = lastPowerData.frequency;
                         powerPublishBuffer["battery"] = lastPowerData.battery;
                         powerPublishBuffer["rssi"] = lastPowerData.rssi;
@@ -1941,6 +2017,10 @@ void handleCommand() {
             if (xQueueSend(networkToLoraQueue, &msg, pdMS_TO_TICKS(100)) != pdTRUE) {
                 Serial.println("[Web] Ошибка отправки команды в очередь");
             } else {
+                if (device == "power" && cmdCode == CMD_RESET_ENERGY) {
+                    allowPowerEnergyBackstep = true;
+                    Serial.println("[Web] Разрешен одноразовый откат energy после reset_energy");
+                }
                 Serial.printf("[Web] Команда 0x%02X добавлена в очередь для %s\n", 
                            cmdCode, device.c_str());
             }
