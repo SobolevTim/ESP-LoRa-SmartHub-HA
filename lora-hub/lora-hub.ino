@@ -130,43 +130,61 @@ struct AckPacket {
 
 // ==================== ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ====================
 
-// Параметры для мониторинга батареи хаба
-// Параметры батареи хаба временно удалены
+// Максимальное количество одновременно подключённых устройств каждого типа
+#define MAX_METEO_DEVICES 4
+#define MAX_POWER_DEVICES 4
 
-// Структуры данных для хранения последних показаний
-struct {
+// Интервал повторной публикации при неудаче (мс)
+#define PUBLISH_RETRY_MS  500
+
+// Слот хранения данных одного метеодатчика.
+// Поля делятся на три группы по владельцу:
+//   [mutex]  — защищены meteoDataMutex, читаются/пишутся с обоих ядер.
+//   [core0]  — только loraTask (Core 0), мьютекс не нужен.
+//   [core1]  — только networkTask (Core 1), мьютекс не нужен.
+struct MeteoDeviceSlot {
+    // [mutex]
     uint16_t deviceId;
     uint32_t timestamp;
-    float    temperature1;
-    float    temperature2;
-    float    humidity;
-    float    pressure;
-    uint8_t  battery;
-    uint8_t  flags;
+    float    temperature1, temperature2, humidity, pressure;
+    uint8_t  battery, flags;
     int16_t  rssi;
-    bool     valid = false;
-} lastMeteoData;
+    bool     valid;
+    // [core0] ожидающая команда для отправки с ACK
+    uint8_t  pendingCmdCode;
+    uint32_t pendingCmdParam;
+    // [core1] флаги отложенной публикации и auto-discovery
+    bool     pendingPublication;
+    uint32_t lastPublishAttempt;
+    bool     discoveryPublished;
+};
 
-struct {
+// Слот хранения данных одного датчика электросети.
+struct PowerDeviceSlot {
+    // [mutex]
     uint16_t deviceId;
     uint32_t timestamp;
-    float    voltage[3];
-    float    current[3];
-    float    power[3];
-    float    energy[3];
-    float    frequency;
-    float    powerFactor[3];
-    uint8_t  battery;
-    uint8_t  flags;
+    float    voltage[3], current[3], power[3], energy[3];
+    float    frequency, powerFactor[3];
+    uint8_t  battery, flags;
     int16_t  rssi;
-    bool     valid = false;
-} lastPowerData;
+    bool     valid;
+    // [core0]
+    uint8_t  pendingCmdCode;
+    uint32_t pendingCmdParam;
+    // [core1]
+    bool     pendingPublication;
+    uint32_t lastPublishAttempt;
+    bool     discoveryPublished;
+    // [core1] состояние монотонного счётчика энергии
+    bool     phaseEnergyInit[3];
+    float    lastEnergy[3];   // последнее опубликованное значение (после backstep-проверки)
+    bool     allowEnergyBackstep;
+};
 
-// Структуры для команд
-struct {
-    uint8_t cmdCode = CMD_NONE;
-    uint32_t cmdParam = 0;
-} pendingMeteoCmd, pendingPowerCmd;
+// Глобальные массивы слотов (zero-init гарантирует valid=false для всех)
+static MeteoDeviceSlot meteoDevices[MAX_METEO_DEVICES];
+static PowerDeviceSlot powerDevices[MAX_POWER_DEVICES];
 
 // LoRa переменные
 char rxpacket[BUFFER_SIZE];
@@ -209,32 +227,7 @@ struct QueueMessage {
     uint32_t cmdParam;     // Параметр команды
 };
 
-bool pendingPowerPublication = false;
-bool pendingMeteoPublication = false;
-unsigned long lastPowerPublishAttempt = 0;
-unsigned long lastMeteoPublishAttempt = 0;
-unsigned long lastSystemPublishAttempt = 0; // Время последней публикации системной информации
-const int publishRetryInterval = 500; // 500 мс между попытками публикации
-
-// Буферы для хранения последних данных для публикации
-DynamicJsonDocument powerPublishBuffer(1024);
-DynamicJsonDocument meteoPublishBuffer(512);
-
-struct EnergyMonotonicState {
-    uint16_t deviceId;
-    bool deviceInitialized;
-    bool phaseInitialized[3];
-    float lastEnergy[3];
-};
-
-EnergyMonotonicState powerEnergyState = {
-    0,
-    false,
-    { false, false, false },
-    { 0.0f, 0.0f, 0.0f }
-};
-
-bool allowPowerEnergyBackstep = false;
+unsigned long lastSystemPublishAttempt = 0;
 const float ENERGY_BACKSTEP_EPS_KWH = 0.001f;
 
 // ==================== ОБЪЯВЛЕНИЯ ФУНКЦИЙ ====================
@@ -281,6 +274,37 @@ void checkHeapMemory();
 void setupWatchdog();
 void feedWatchdog();
 
+// ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ СЛОТОВ ====================
+
+// Находит слот по deviceId или выделяет первый свободный.
+// Вызывается под meteoDataMutex (Core 1) или без него (Core 0).
+// Возвращает индекс [0, MAX_METEO_DEVICES) или -1 если все слоты заняты.
+int findOrAllocMeteoSlot(uint16_t deviceId) {
+    int freeSlot = -1;
+    for (int i = 0; i < MAX_METEO_DEVICES; i++) {
+        if (meteoDevices[i].valid && meteoDevices[i].deviceId == deviceId) return i;
+        if (!meteoDevices[i].valid && freeSlot < 0) freeSlot = i;
+    }
+    if (freeSlot >= 0) {
+        memset(&meteoDevices[freeSlot], 0, sizeof(MeteoDeviceSlot));
+        meteoDevices[freeSlot].deviceId = deviceId;
+    }
+    return freeSlot;
+}
+
+int findOrAllocPowerSlot(uint16_t deviceId) {
+    int freeSlot = -1;
+    for (int i = 0; i < MAX_POWER_DEVICES; i++) {
+        if (powerDevices[i].valid && powerDevices[i].deviceId == deviceId) return i;
+        if (!powerDevices[i].valid && freeSlot < 0) freeSlot = i;
+    }
+    if (freeSlot >= 0) {
+        memset(&powerDevices[freeSlot], 0, sizeof(PowerDeviceSlot));
+        powerDevices[freeSlot].deviceId = deviceId;
+    }
+    return freeSlot;
+}
+
 // ==================== ЗАДАЧИ FREERTOS ====================
 
 // Задача для LoRa (Ядро 0)
@@ -319,17 +343,29 @@ void loraTask(void *pvParameters) {
     while (true) {
         // Проверяем очередь сообщений от задачи сети
         if (xQueueReceive(networkToLoraQueue, &incomingMsg, 0) == pdTRUE) {
-            // Применяем команду из очереди
             if (incomingMsg.messageType == 1) {  // Команда для метеодатчика
-                pendingMeteoCmd.cmdCode = incomingMsg.cmdCode;
-                pendingMeteoCmd.cmdParam = incomingMsg.cmdParam;
-                Serial.printf("[LoRa Task] Команда 0x%02X для метеодатчика %d добавлена\n", 
-                           incomingMsg.cmdCode, incomingMsg.deviceId);
+                // Ставим команду в слот нужного устройства (Core 0 only, мьютекс не нужен)
+                uint16_t targetId = incomingMsg.deviceId;
+                for (int i = 0; i < MAX_METEO_DEVICES; i++) {
+                    if (meteoDevices[i].valid &&
+                        (targetId == 0 || meteoDevices[i].deviceId == targetId)) {
+                        meteoDevices[i].pendingCmdCode  = incomingMsg.cmdCode;
+                        meteoDevices[i].pendingCmdParam = incomingMsg.cmdParam;
+                        Serial.printf("[LoRa] Команда 0x%02X -> метеодатчик 0x%04X\n",
+                                      incomingMsg.cmdCode, meteoDevices[i].deviceId);
+                    }
+                }
             } else if (incomingMsg.messageType == 2) {  // Команда для датчика электросети
-                pendingPowerCmd.cmdCode = incomingMsg.cmdCode;
-                pendingPowerCmd.cmdParam = incomingMsg.cmdParam;
-                Serial.printf("[LoRa Task] Команда 0x%02X для датчика электросети %d добавлена\n", 
-                           incomingMsg.cmdCode, incomingMsg.deviceId);
+                uint16_t targetId = incomingMsg.deviceId;
+                for (int i = 0; i < MAX_POWER_DEVICES; i++) {
+                    if (powerDevices[i].valid &&
+                        (targetId == 0 || powerDevices[i].deviceId == targetId)) {
+                        powerDevices[i].pendingCmdCode  = incomingMsg.cmdCode;
+                        powerDevices[i].pendingCmdParam = incomingMsg.cmdParam;
+                        Serial.printf("[LoRa] Команда 0x%02X -> датчик сети 0x%04X\n",
+                                      incomingMsg.cmdCode, powerDevices[i].deviceId);
+                    }
+                }
             }
         }
 
@@ -360,45 +396,31 @@ void loraTask(void *pvParameters) {
                     switch (header->sensorType) {
                         case SENSOR_TYPE_METEO:
                             processMeteoData();
-                            
-                            // Уведомляем задачу сети о новых метеоданных
-                            if (lastMeteoData.valid) {
-                                QueueMessage msg;
-                                msg.messageType = 1;  // Метеоданные
-                                msg.deviceId = lastMeteoData.deviceId;
+                            {
+                                // Уведомляем networkTask. deviceId берём из пакета напрямую —
+                                // он уже верифицирован в processMeteoData.
+                                PacketHeader* h = (PacketHeader*)rxpacket;
+                                QueueMessage msg = {};
+                                msg.messageType = 1;
+                                msg.deviceId    = h->deviceId;
                                 if (xQueueSend(loraToNetworkQueue, &msg, 0) != pdTRUE) {
-                                    Serial.println("[LoRa Task] Не удалось отправить сообщение о метеоданных");
+                                    Serial.println("[LoRa] Очередь loraToNetwork заполнена (meteo)");
                                 }
                             }
                             break;
-                            
+
                         case SENSOR_TYPE_POWER:
-                            // Человекочитаемый вывод сразу!
                             if (rxSize == sizeof(PowerSensorPacket)) {
                                 printPowerPacketHuman((PowerSensorPacket*)rxpacket);
                             }
                             processPowerData();
-                            
-                            // Уведомляем задачу сети о новых данных электросети
-                            if (lastPowerData.valid) {
-                                QueueMessage msg;
-                                msg.messageType = 2;  // Данные электросети
-                                msg.deviceId = lastPowerData.deviceId;
-                                
-                                // Добавьте отладочную информацию
-                                Serial.println("[LoRa Task] Отправка уведомления о данных электросети в сетевую задачу");
-                                
+                            {
+                                PacketHeader* h = (PacketHeader*)rxpacket;
+                                QueueMessage msg = {};
+                                msg.messageType = 2;
+                                msg.deviceId    = h->deviceId;
                                 if (xQueueSend(loraToNetworkQueue, &msg, pdMS_TO_TICKS(1000)) != pdTRUE) {
-                                    Serial.println("[LoRa Task] Не удалось отправить сообщение о данных электросети");
-                                    // Попытка повторить через короткое время
-                                    vTaskDelay(pdMS_TO_TICKS(50));
-                                    if (xQueueSend(loraToNetworkQueue, &msg, pdMS_TO_TICKS(500)) != pdTRUE) {
-                                        Serial.println("[LoRa Task] Повторная попытка также не удалась");
-                                    } else {
-                                        Serial.println("[LoRa Task] Успех после повторной попытки");
-                                    }
-                                } else {
-                                    Serial.println("[LoRa Task] Уведомление о данных электросети успешно отправлено");
+                                    Serial.println("[LoRa] Очередь loraToNetwork заполнена (power)");
                                 }
                             }
                             break;
@@ -487,225 +509,239 @@ void networkTask(void *pvParameters) {
         // Обработка веб-запросов
         server.handleClient();
         
-        // Проверяем очередь сообщений от задачи LoRa
+        // ── Входящие пакеты от loraTask ──────────────────────────────────────
         if (xQueueReceive(loraToNetworkQueue, &incomingMsg, 0) == pdTRUE) {
-            // Добавляем задержку для стабилизации системы
             vTaskDelay(pdMS_TO_TICKS(10));
-            
-            // Обрабатываем сообщение в зависимости от типа
-            if (incomingMsg.messageType == 1) {  // Метеоданные
-                // Копируем данные метеодатчика в буфер публикации
+
+            if (incomingMsg.messageType == 1) {
+                // ── Метеоданные ──
+                uint16_t devId = incomingMsg.deviceId;
+
+                // Auto-discovery (вне мьютекса — нужен только deviceId, он уже известен)
+                for (int i = 0; i < MAX_METEO_DEVICES; i++) {
+                    if (meteoDevices[i].valid && meteoDevices[i].deviceId == devId &&
+                        !meteoDevices[i].discoveryPublished) {
+                        publishMeteoDiscovery(devId);
+                        meteoDevices[i].discoveryPublished = true;
+                        break;
+                    }
+                }
+
+                // Помечаем слот на публикацию (под мьютексом)
                 if (xSemaphoreTake(meteoDataMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-                    if (lastMeteoData.valid) {
-                        // Копируем данные в буфер
-                        meteoPublishBuffer.clear();
-                        meteoPublishBuffer["temperature1"] = lastMeteoData.temperature1;
-                        meteoPublishBuffer["temperature2"] = lastMeteoData.temperature2;
-                        meteoPublishBuffer["humidity"] = lastMeteoData.humidity;
-                        meteoPublishBuffer["pressure"] = lastMeteoData.pressure;
-                        meteoPublishBuffer["battery"] = lastMeteoData.battery;
-                        meteoPublishBuffer["rssi"] = lastMeteoData.rssi;
-                        meteoPublishBuffer["timestamp"] = lastMeteoData.timestamp;
-                        
-                        // Добавляем флаги
-                        meteoPublishBuffer["flags"] = lastMeteoData.flags;
-                        
-                        // Добавляем расшифровку флагов для удобства
-                        JsonObject flags_info = meteoPublishBuffer.createNestedObject("flags_info");
-                        flags_info["first_boot"] = (lastMeteoData.flags & FLAG_FIRST_BOOT) ? true : false;
-                        flags_info["usb_power"] = (lastMeteoData.flags & FLAG_USB_POWER) ? true : false;
-                        flags_info["low_battery"] = (lastMeteoData.flags & FLAG_LOW_BATTERY) ? true : false;
-                        flags_info["aht_error"] = (lastMeteoData.flags & FLAG_AHT_ERROR) ? true : false;
-                        flags_info["bmp_error"] = (lastMeteoData.flags & FLAG_BMP_ERROR) ? true : false;
-                        
-                        // Запоминаем ID устройства для автообнаружения
-                        static uint16_t lastMeteoDeviceId = 0;
-                        if (lastMeteoData.deviceId != lastMeteoDeviceId) {
-                            publishMeteoDiscovery(lastMeteoData.deviceId);
-                            lastMeteoDeviceId = lastMeteoData.deviceId;
+                    for (int i = 0; i < MAX_METEO_DEVICES; i++) {
+                        if (meteoDevices[i].valid && meteoDevices[i].deviceId == devId) {
+                            meteoDevices[i].pendingPublication = true;
+                            break;
                         }
-                        
-                        pendingMeteoPublication = true;
-                        Serial.println("[Network] Данные метеодатчика скопированы в буфер для публикации");
                     }
                     xSemaphoreGive(meteoDataMutex);
                 }
-            } else if (incomingMsg.messageType == 2) {  // Данные электросети
-                // Копируем данные электросети в буфер публикации
-                if (xSemaphoreTake(powerDataMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-                    Serial.println("[Network] Получен доступ к данным электросети");
-                    if (lastPowerData.valid) {
-                        // Копируем данные в буфер
-                        powerPublishBuffer.clear();
 
-                        if (!powerEnergyState.deviceInitialized || powerEnergyState.deviceId != lastPowerData.deviceId) {
-                            powerEnergyState.deviceInitialized = true;
-                            powerEnergyState.deviceId = lastPowerData.deviceId;
-                            for (int i = 0; i < 3; i++) {
-                                powerEnergyState.phaseInitialized[i] = false;
-                                powerEnergyState.lastEnergy[i] = 0.0f;
-                            }
-                        }
+            } else if (incomingMsg.messageType == 2) {
+                // ── Данные электросети ──
+                uint16_t devId = incomingMsg.deviceId;
 
-                        bool phase1Available = (lastPowerData.flags & FLAG_PHASE1_ERROR) == 0;
-                        bool phase2Available = (lastPowerData.flags & FLAG_PHASE2_ERROR) == 0;
-                        bool phase3Available = (lastPowerData.flags & FLAG_PHASE3_ERROR) == 0;
-
-                        if (phase1Available) {
-                            powerPublishBuffer["voltage1"] = lastPowerData.voltage[0];
-                            powerPublishBuffer["current1"] = lastPowerData.current[0];
-                            powerPublishBuffer["power1"] = lastPowerData.power[0];
-                            float energy1 = lastPowerData.energy[0];
-                            if (!allowPowerEnergyBackstep && powerEnergyState.phaseInitialized[0] &&
-                                (energy1 + ENERGY_BACKSTEP_EPS_KWH) < powerEnergyState.lastEnergy[0]) {
-                                Serial.printf("[MQTT] Anti-backstep L1: %.3f -> %.3f (clamped)\n",
-                                             powerEnergyState.lastEnergy[0], energy1);
-                                energy1 = powerEnergyState.lastEnergy[0];
-                            }
-                            powerPublishBuffer["energy1"] = energy1;
-                            powerEnergyState.lastEnergy[0] = energy1;
-                            powerEnergyState.phaseInitialized[0] = true;
-                            powerPublishBuffer["power_factor1"] = lastPowerData.powerFactor[0];
-                        } else {
-                            powerPublishBuffer["voltage1"] = 0;
-                        }
-
-                        if (phase2Available) {
-                            powerPublishBuffer["voltage2"] = lastPowerData.voltage[1];
-                            powerPublishBuffer["current2"] = lastPowerData.current[1];
-                            powerPublishBuffer["power2"] = lastPowerData.power[1];
-                            float energy2 = lastPowerData.energy[1];
-                            if (!allowPowerEnergyBackstep && powerEnergyState.phaseInitialized[1] &&
-                                (energy2 + ENERGY_BACKSTEP_EPS_KWH) < powerEnergyState.lastEnergy[1]) {
-                                Serial.printf("[MQTT] Anti-backstep L2: %.3f -> %.3f (clamped)\n",
-                                             powerEnergyState.lastEnergy[1], energy2);
-                                energy2 = powerEnergyState.lastEnergy[1];
-                            }
-                            powerPublishBuffer["energy2"] = energy2;
-                            powerEnergyState.lastEnergy[1] = energy2;
-                            powerEnergyState.phaseInitialized[1] = true;
-                            powerPublishBuffer["power_factor2"] = lastPowerData.powerFactor[1];
-                        } else {
-                            powerPublishBuffer["voltage2"] = 0;
-                        }
-
-                        if (phase3Available) {
-                            powerPublishBuffer["voltage3"] = lastPowerData.voltage[2];
-                            powerPublishBuffer["current3"] = lastPowerData.current[2];
-                            powerPublishBuffer["power3"] = lastPowerData.power[2];
-                            float energy3 = lastPowerData.energy[2];
-                            if (!allowPowerEnergyBackstep && powerEnergyState.phaseInitialized[2] &&
-                                (energy3 + ENERGY_BACKSTEP_EPS_KWH) < powerEnergyState.lastEnergy[2]) {
-                                Serial.printf("[MQTT] Anti-backstep L3: %.3f -> %.3f (clamped)\n",
-                                             powerEnergyState.lastEnergy[2], energy3);
-                                energy3 = powerEnergyState.lastEnergy[2];
-                            }
-                            powerPublishBuffer["energy3"] = energy3;
-                            powerEnergyState.lastEnergy[2] = energy3;
-                            powerEnergyState.phaseInitialized[2] = true;
-                            powerPublishBuffer["power_factor3"] = lastPowerData.powerFactor[2];
-                        } else {
-                            powerPublishBuffer["voltage3"] = 0;
-                        }
-
-                        // Разрешение отката используется только для одного подтвержденного цикла после reset_energy
-                        allowPowerEnergyBackstep = false;
-
-                        powerPublishBuffer["frequency"] = lastPowerData.frequency;
-                        powerPublishBuffer["battery"] = lastPowerData.battery;
-                        powerPublishBuffer["rssi"] = lastPowerData.rssi;
-                        powerPublishBuffer["timestamp"] = lastPowerData.timestamp;
-                        
-                        // Добавляем флаги
-                        powerPublishBuffer["flags"] = lastPowerData.flags;
-                        
-                        // Добавляем расшифровку флагов для удобства
-                        JsonObject flags_info = powerPublishBuffer.createNestedObject("flags_info");
-                        flags_info["first_boot"] = (lastPowerData.flags & FLAG_FIRST_BOOT) ? true : false;
-                        flags_info["usb_power"] = (lastPowerData.flags & FLAG_USB_POWER) ? true : false;
-                        flags_info["low_battery"] = (lastPowerData.flags & FLAG_LOW_BATTERY) ? true : false;
-                        flags_info["phase1_error"] = (lastPowerData.flags & FLAG_PHASE1_ERROR) ? true : false;
-                        flags_info["phase2_error"] = (lastPowerData.flags & FLAG_PHASE2_ERROR) ? true : false;
-                        flags_info["phase3_error"] = (lastPowerData.flags & FLAG_PHASE3_ERROR) ? true : false;
-                        flags_info["freq_error"] = (lastPowerData.flags & FLAG_FREQ_ERROR) ? true : false;
-                        
-                        // Запоминаем ID устройства для автообнаружения
-                        static uint16_t lastPowerDeviceId = 0;
-                        if (lastPowerData.deviceId != lastPowerDeviceId) {
-                            publishPowerDiscovery(lastPowerData.deviceId);
-                            lastPowerDeviceId = lastPowerData.deviceId;
-                        }
-                        
-                        pendingPowerPublication = true;
-                        Serial.println("[Network] Данные электросети скопированы в буфер для публикации");
+                // Находим слот (valid гарантируется — processPowerData уже отработал)
+                int slot = -1;
+                for (int i = 0; i < MAX_POWER_DEVICES; i++) {
+                    if (powerDevices[i].valid && powerDevices[i].deviceId == devId) {
+                        slot = i; break;
                     }
-                    xSemaphoreGive(powerDataMutex);
-                    Serial.println("[Network] Мьютекс данных электросети освобожден");
-                } else {
-                    Serial.println("[Network] Не удалось получить доступ к данным электросети для копирования");
                 }
-            }
-        }
-        // Отложенная публикация данных из буферов
-        if (pendingMeteoPublication && (millis() - lastMeteoPublishAttempt > publishRetryInterval)) {
-            lastMeteoPublishAttempt = millis();
-            
-            // Публикуем данные метеодатчика из буфера
-            String meteoId = "";
-            
-            // Безопасно получаем ID устройства
-            if (xSemaphoreTake(meteoDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                if (lastMeteoData.valid) {
-                    meteoId = getUniqueId("meteo", lastMeteoData.deviceId);
-                }
-                xSemaphoreGive(meteoDataMutex);
-            }
-            
-            if (meteoId.length() > 0) {
-                char topic[100];
-                snprintf(topic, sizeof(topic), "lora_hub/sensor/%s/state", meteoId.c_str());
-                
-                String jsonString;
-                serializeJson(meteoPublishBuffer, jsonString);
-                
-                if (mqtt_client.publish(topic, jsonString.c_str())) {
-                    Serial.println("[MQTT] Отправлены данные метеодатчика");
-                    pendingMeteoPublication = false;  // Сбрасываем флаг после успешной публикации
-                } else {
-                    Serial.println("[MQTT] Ошибка отправки данных метеодатчика");
+
+                if (slot >= 0) {
+                    PowerDeviceSlot& d = powerDevices[slot];
+
+                    // Читаем сырые данные энергии под мьютексом
+                    float rawE[3]; uint8_t flags;
+                    if (xSemaphoreTake(powerDataMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+                        for (int i = 0; i < 3; i++) rawE[i] = d.energy[i];
+                        flags = d.flags;
+                        xSemaphoreGive(powerDataMutex);
+
+                        // Backstep-обработка (Core 1 only — без мьютекса)
+                        const float PZEM_MAX = 9999.0f;
+                        bool backstepObserved = false;
+                        for (int ph = 0; ph < 3; ph++) {
+                            float e = rawE[ph];
+                            if (d.phaseEnergyInit[ph] &&
+                                (e + ENERGY_BACKSTEP_EPS_KWH) < d.lastEnergy[ph]) {
+                                bool allowed = d.allowEnergyBackstep ||
+                                               (d.lastEnergy[ph] > PZEM_MAX - 5.0f && e < 5.0f);
+                                if (allowed) {
+                                    Serial.printf("[MQTT] Backstep L%d allowed: %.3f->%.3f\n",
+                                                  ph+1, d.lastEnergy[ph], e);
+                                    d.phaseEnergyInit[ph] = false;
+                                    backstepObserved = true;
+                                } else {
+                                    Serial.printf("[MQTT] Anti-backstep L%d: clamped %.3f\n",
+                                                  ph+1, d.lastEnergy[ph]);
+                                    e = d.lastEnergy[ph];
+                                }
+                            }
+                            d.lastEnergy[ph]      = e;
+                            d.phaseEnergyInit[ph] = true;
+                        }
+                        if (d.allowEnergyBackstep && backstepObserved) {
+                            d.allowEnergyBackstep = false;
+                            Serial.println("[MQTT] Energy reset confirmed, anti-backstep re-enabled");
+                        }
+                    }
+
+                    // Auto-discovery
+                    if (!d.discoveryPublished) {
+                        publishPowerDiscovery(devId);
+                        d.discoveryPublished = true;
+                    }
+
+                    // Помечаем на публикацию
+                    if (xSemaphoreTake(powerDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                        d.pendingPublication = true;
+                        xSemaphoreGive(powerDataMutex);
+                    }
                 }
             }
         }
 
-        if (pendingPowerPublication && (millis() - lastPowerPublishAttempt > publishRetryInterval)) {
-            lastPowerPublishAttempt = millis();
-            
-            // Публикуем данные электросети из буфера
-            String powerId = "";
-            
-            // Безопасно получаем ID устройства
-            if (xSemaphoreTake(powerDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                if (lastPowerData.valid) {
-                    powerId = getUniqueId("power", lastPowerData.deviceId);
+        // ── Отложенная публикация: перебираем все слоты ──────────────────────
+        if (mqtt_client.connected()) {
+
+            // -- Метеодатчики --
+            for (int si = 0; si < MAX_METEO_DEVICES; si++) {
+                MeteoDeviceSlot& md = meteoDevices[si];
+                if (!md.valid || !md.pendingPublication) continue;
+                if (millis() - md.lastPublishAttempt <= PUBLISH_RETRY_MS) continue;
+
+                md.lastPublishAttempt = millis();
+
+                // Снимок данных под мьютексом
+                MeteoDeviceSlot snap;
+                bool gotMutex = false;
+                if (xSemaphoreTake(meteoDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    snap = md;   // полная копия структуры
+                    gotMutex = true;
+                    xSemaphoreGive(meteoDataMutex);
                 }
-                xSemaphoreGive(powerDataMutex);
-            }
-            
-            if (powerId.length() > 0) {
-                char topic[100];
-                snprintf(topic, sizeof(topic), "lora_hub/sensor/%s/state", powerId.c_str());
-                
-                String jsonString;
-                serializeJson(powerPublishBuffer, jsonString);
-                
-                if (mqtt_client.publish(topic, jsonString.c_str())) {
-                    Serial.println("[MQTT] Отправлены данные датчика электросети");
-                    pendingPowerPublication = false;  // Сбрасываем флаг после успешной публикации
+                if (!gotMutex) continue;
+
+                // Строим JSON
+                DynamicJsonDocument doc(512);
+                bool ahtErr = (snap.flags & FLAG_AHT_ERROR) != 0;
+                bool bmpErr = (snap.flags & FLAG_BMP_ERROR) != 0;
+
+                if (!ahtErr) {
+                    doc["temperature1"] = snap.temperature1;
+                    doc["humidity"]     = snap.humidity;
                 } else {
-                    Serial.println("[MQTT] Ошибка отправки данных датчика электросети");
+                    doc["temperature1"] = (snap.temperature1 > -998.0f) ?
+                                          snap.temperature1 : (float)nullptr;
+                    if (snap.temperature1 <= -998.0f) doc["temperature1"] = nullptr;
+                    doc["humidity"] = nullptr;
+                }
+                if (!bmpErr) {
+                    doc["temperature2"] = snap.temperature2;
+                    doc["pressure"]     = snap.pressure;
+                } else {
+                    doc["temperature2"] = nullptr;
+                    doc["pressure"]     = nullptr;
+                }
+                doc["battery"]   = snap.battery;
+                doc["rssi"]      = snap.rssi;
+                doc["timestamp"] = snap.timestamp;
+                doc["flags"]     = snap.flags;
+                JsonObject fi = doc.createNestedObject("flags_info");
+                fi["first_boot"]  = (bool)(snap.flags & FLAG_FIRST_BOOT);
+                fi["usb_power"]   = (bool)(snap.flags & FLAG_USB_POWER);
+                fi["low_battery"] = (bool)(snap.flags & FLAG_LOW_BATTERY);
+                fi["aht_error"]   = ahtErr;
+                fi["bmp_error"]   = bmpErr;
+
+                String topic = "lora_hub/sensor/" + getUniqueId("meteo", snap.deviceId) + "/state";
+                String json; serializeJson(doc, json);
+
+                if (mqtt_client.publish(topic.c_str(), json.c_str())) {
+                    md.pendingPublication = false;
+                    Serial.printf("[MQTT] Метеодатчик 0x%04X опубликован\n", snap.deviceId);
                 }
             }
-        }
+
+            // -- Датчики электросети --
+            for (int si = 0; si < MAX_POWER_DEVICES; si++) {
+                PowerDeviceSlot& pd = powerDevices[si];
+                if (!pd.valid || !pd.pendingPublication) continue;
+                if (millis() - pd.lastPublishAttempt <= PUBLISH_RETRY_MS) continue;
+
+                pd.lastPublishAttempt = millis();
+
+                // Снимок под мьютексом
+                PowerDeviceSlot snap;
+                bool gotMutex = false;
+                if (xSemaphoreTake(powerDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    snap = pd;
+                    gotMutex = true;
+                    xSemaphoreGive(powerDataMutex);
+                }
+                if (!gotMutex) continue;
+
+                DynamicJsonDocument doc(1024);
+                bool ph1 = (snap.flags & FLAG_PHASE1_ERROR) == 0;
+                bool ph2 = (snap.flags & FLAG_PHASE2_ERROR) == 0;
+                bool ph3 = (snap.flags & FLAG_PHASE3_ERROR) == 0;
+
+                if (ph1) {
+                    doc["voltage1"]      = snap.voltage[0];
+                    doc["current1"]      = snap.current[0];
+                    doc["power1"]        = snap.power[0];
+                    doc["power_factor1"] = snap.powerFactor[0];
+                    doc["energy1"]       = snap.lastEnergy[0]; // обработанное значение
+                } else {
+                    doc["voltage1"] = 0; doc["current1"] = 0;
+                    doc["power1"]   = 0; doc["power_factor1"] = 0;
+                }
+                if (ph2) {
+                    doc["voltage2"]      = snap.voltage[1];
+                    doc["current2"]      = snap.current[1];
+                    doc["power2"]        = snap.power[1];
+                    doc["power_factor2"] = snap.powerFactor[1];
+                    doc["energy2"]       = snap.lastEnergy[1];
+                } else {
+                    doc["voltage2"] = 0; doc["current2"] = 0;
+                    doc["power2"]   = 0; doc["power_factor2"] = 0;
+                }
+                if (ph3) {
+                    doc["voltage3"]      = snap.voltage[2];
+                    doc["current3"]      = snap.current[2];
+                    doc["power3"]        = snap.power[2];
+                    doc["power_factor3"] = snap.powerFactor[2];
+                    doc["energy3"]       = snap.lastEnergy[2];
+                } else {
+                    doc["voltage3"] = 0; doc["current3"] = 0;
+                    doc["power3"]   = 0; doc["power_factor3"] = 0;
+                }
+                doc["frequency"] = snap.frequency;
+                doc["battery"]   = snap.battery;
+                doc["rssi"]      = snap.rssi;
+                doc["timestamp"] = snap.timestamp;
+                doc["flags"]     = snap.flags;
+                JsonObject fi = doc.createNestedObject("flags_info");
+                fi["first_boot"]  = (bool)(snap.flags & FLAG_FIRST_BOOT);
+                fi["usb_power"]   = (bool)(snap.flags & FLAG_USB_POWER);
+                fi["low_battery"] = (bool)(snap.flags & FLAG_LOW_BATTERY);
+                fi["phase1_error"]= !ph1;
+                fi["phase2_error"]= !ph2;
+                fi["phase3_error"]= !ph3;
+                fi["freq_error"]  = (bool)(snap.flags & FLAG_FREQ_ERROR);
+
+                String topic = "lora_hub/sensor/" + getUniqueId("power", snap.deviceId) + "/state";
+                String json; serializeJson(doc, json);
+
+                if (mqtt_client.publish(topic.c_str(), json.c_str())) {
+                    pd.pendingPublication = false;
+                    Serial.printf("[MQTT] Датчик сети 0x%04X опубликован\n", snap.deviceId);
+                }
+            }
+        } // mqtt_client.connected()
 
         // Повторная NTP синхронизация каждые 6 часов
         if (wifiConnected && millis() - lastNtpSync > 21600000) {
@@ -798,35 +834,43 @@ void processMeteoData() {
         return;
     }
     
-    // Захватываем мьютекс перед изменением общих данных
+    // Сохраняем данные в слот (под мьютексом — общий доступ Core 0 + Core 1)
     if (xSemaphoreTake(meteoDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        // Проверяем, является ли это новым устройством (первое получение данных)
-        bool isNewDevice = !lastMeteoData.valid || (lastMeteoData.deviceId != p->header.deviceId);
-        
-        // Сохраняем данные метеодатчика
-        lastMeteoData.deviceId    = p->header.deviceId;
-        lastMeteoData.timestamp   = p->header.timestamp;
-        lastMeteoData.temperature1 = p->temperature1;
-        lastMeteoData.temperature2 = p->temperature2;
-        lastMeteoData.humidity    = p->humidity;
-        lastMeteoData.pressure    = p->pressure;
-        lastMeteoData.battery     = p->battery;
-        lastMeteoData.flags       = p->flags;
-        lastMeteoData.rssi        = rssi;
-        lastMeteoData.valid       = true;
-        
-        Serial.println("[LoRa] Данные метеодатчика сохранены");
+        int slot = findOrAllocMeteoSlot(p->header.deviceId);
+        if (slot >= 0) {
+            MeteoDeviceSlot& d = meteoDevices[slot];
+            d.deviceId     = p->header.deviceId;
+            d.timestamp    = p->header.timestamp;
+            d.temperature1 = p->temperature1;
+            d.temperature2 = p->temperature2;
+            d.humidity     = p->humidity;
+            d.pressure     = p->pressure;
+            d.battery      = p->battery;
+            d.flags        = p->flags;
+            d.rssi         = rssi;
+            d.valid        = true;
+            Serial.printf("[LoRa] Метеоданные сохранены в слот %d (ID=0x%04X)\n", slot, d.deviceId);
+        } else {
+            Serial.println("[LoRa] Нет свободного слота для метеодатчика!");
+        }
         xSemaphoreGive(meteoDataMutex);
     } else {
-        Serial.println("[LoRa] Ошибка доступа к метеоданным (таймаут мьютекса)");
+        Serial.println("[LoRa] Таймаут мьютекса в processMeteoData");
     }
-    
-    // Отправляем ACK с командой, если есть ожидающая команда
-    sendAckWithCommand(p->header.deviceId, pendingMeteoCmd.cmdCode, pendingMeteoCmd.cmdParam);
-    
-    // Сбрасываем команду после отправки
-    pendingMeteoCmd.cmdCode = CMD_NONE;
-    pendingMeteoCmd.cmdParam = 0;
+
+    // Команды хранятся в слоте — поле Core 0 only, мьютекс не нужен
+    uint8_t  cmd   = CMD_NONE;
+    uint32_t param = 0;
+    for (int i = 0; i < MAX_METEO_DEVICES; i++) {
+        if (meteoDevices[i].valid && meteoDevices[i].deviceId == p->header.deviceId) {
+            cmd   = meteoDevices[i].pendingCmdCode;
+            param = meteoDevices[i].pendingCmdParam;
+            meteoDevices[i].pendingCmdCode  = CMD_NONE;
+            meteoDevices[i].pendingCmdParam = 0;
+            break;
+        }
+    }
+    sendAckWithCommand(p->header.deviceId, cmd, param);
 }
 
 // Функция обработки данных электросети
@@ -854,44 +898,47 @@ void processPowerData() {
         return;
     }
     
-    // Захватываем мьютекс перед изменением общих данных
+    // Сохраняем данные в слот
     if (xSemaphoreTake(powerDataMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-        Serial.println("[Debug] Мьютекс захвачен в processPowerData");
-        
-        // Проверяем, является ли это новым устройством (первое получение данных)
-        bool isNewDevice = !lastPowerData.valid || (lastPowerData.deviceId != p->header.deviceId);
-        
-        // Сохраняем данные электросети
-        lastPowerData.deviceId    = p->header.deviceId;
-        lastPowerData.timestamp   = p->header.timestamp;
-        
-        for(int i = 0; i < 3; i++) {
-            lastPowerData.voltage[i] = p->voltage[i];
-            lastPowerData.current[i] = p->current[i];
-            lastPowerData.power[i] = p->power[i];
-            lastPowerData.energy[i] = p->energy[i];
-            lastPowerData.powerFactor[i] = p->powerFactor[i];
+        int slot = findOrAllocPowerSlot(p->header.deviceId);
+        if (slot >= 0) {
+            PowerDeviceSlot& d = powerDevices[slot];
+            d.deviceId  = p->header.deviceId;
+            d.timestamp = p->header.timestamp;
+            for (int i = 0; i < 3; i++) {
+                d.voltage[i]     = p->voltage[i];
+                d.current[i]     = p->current[i];
+                d.power[i]       = p->power[i];
+                d.energy[i]      = p->energy[i];
+                d.powerFactor[i] = p->powerFactor[i];
+            }
+            d.frequency = p->frequency;
+            d.battery   = p->battery;
+            d.flags     = p->flags;
+            d.rssi      = rssi;
+            d.valid     = true;
+            Serial.printf("[LoRa] Данные электросети сохранены в слот %d (ID=0x%04X)\n", slot, d.deviceId);
+        } else {
+            Serial.println("[LoRa] Нет свободного слота для датчика электросети!");
         }
-        
-        lastPowerData.frequency   = p->frequency;
-        lastPowerData.battery     = p->battery;
-        lastPowerData.flags       = p->flags;
-        lastPowerData.rssi        = rssi;
-        lastPowerData.valid       = true;
-    
-        Serial.println("[LoRa] Данные электросети сохранены");
-        Serial.println("[Debug] PowerData мьютекс освобожден в processPowerData");
         xSemaphoreGive(powerDataMutex);
     } else {
-        Serial.println("[LoRa] Ошибка доступа к данным электросети (таймаут мьютекса)");
+        Serial.println("[LoRa] Таймаут мьютекса в processPowerData");
     }
-    
-    // Отправляем ACK с командой, если есть ожидающая команда
-    sendAckWithCommand(p->header.deviceId, pendingPowerCmd.cmdCode, pendingPowerCmd.cmdParam);
-    
-    // Сбрасываем команду после отправки
-    pendingPowerCmd.cmdCode = CMD_NONE;
-    pendingPowerCmd.cmdParam = 0;
+
+    // ACK с командой (Core 0 only, без мьютекса)
+    uint8_t  cmd   = CMD_NONE;
+    uint32_t param = 0;
+    for (int i = 0; i < MAX_POWER_DEVICES; i++) {
+        if (powerDevices[i].valid && powerDevices[i].deviceId == p->header.deviceId) {
+            cmd   = powerDevices[i].pendingCmdCode;
+            param = powerDevices[i].pendingCmdParam;
+            powerDevices[i].pendingCmdCode  = CMD_NONE;
+            powerDevices[i].pendingCmdParam = 0;
+            break;
+        }
+    }
+    sendAckWithCommand(p->header.deviceId, cmd, param);
 }
 
 // Функция отправки ACK (с контролем ошибок)
@@ -1118,447 +1165,380 @@ unsigned long getCurrentTimestamp() {
     return baseTimestamp + uptime;
 }
 
-// Функции для публикации конфигурации автообнаружения (не изменены, но требуется больше памяти)
 void publishMeteoDiscovery(uint16_t deviceId) {
-    DynamicJsonDocument doc(1024);
+    // Буфер 1024 байт: первый сенсор содержит payload_available + полный блок device,
+    // что с UTF-8 именами превышает 512 байт (старый размер).
+    DynamicJsonDocument doc(1536);
     String uniqueId = getUniqueId("meteo", deviceId);
+    String stateTopic = "lora_hub/sensor/" + uniqueId + "/state";
     char topic[100];
-    char message[512];
-    
-    // Конфигурация для температуры 1
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_temp1/config", 
+    char message[1024];
+
+    // Вспомогательная лямбда: добавляет device.identifiers как JSON-массив.
+    // HA требует именно массив; строка "[\"...\"]" не работает корректно.
+    auto addDevice = [&](bool fullInfo) {
+        JsonObject dev = doc.createNestedObject("device");
+        JsonArray ids = dev.createNestedArray("identifiers");
+        ids.add("lora_meteo_" + String(deviceId));
+        if (fullInfo) {
+            dev["name"]         = "LoRa Метеодатчик " + String(deviceId);
+            dev["manufacturer"] = "Timofey Sobolev";
+            dev["model"]        = "LoRa Метеодатчик";
+            dev["sw_version"]   = "1.0";
+        }
+    };
+
+    // ── Температура 1 (AHT20) ──────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_temp1/config",
              mqtt_discovery_prefix, uniqueId.c_str());
-    
     doc.clear();
-    doc["name"] = "Температура 1";
-    doc["unique_id"] = uniqueId + "_temp1";
-    doc["device_class"] = "temperature";
-    doc["state_class"] = "measurement";
-    doc["unit_of_measurement"] = "°C";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.temperature1 }}";
-    doc["availability_topic"] = "lora_hub/status";
-    doc["payload_available"] = "online";
+    doc["name"]                  = "Температура 1";
+    doc["unique_id"]             = uniqueId + "_temp1";
+    doc["device_class"]          = "temperature";
+    doc["state_class"]           = "measurement";
+    doc["unit_of_measurement"]   = "°C";
+    doc["state_topic"]           = stateTopic;
+    doc["value_template"]        = "{{ value_json.temperature1 }}";
+    doc["availability_topic"]    = "lora_hub/status";
+    doc["payload_available"]     = "online";
     doc["payload_not_available"] = "offline";
-    
-    // Добавляем информацию об устройстве
-    JsonObject device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_meteo_" + String(deviceId) + "\"]";
-    device["name"] = "LoRa Метеодатчик " + String(deviceId);
-    device["manufacturer"] = "Timofey Sobolev";
-    device["model"] = "LoRa Метеодатчик";
-    device["sw_version"] = "1.0";
-    
-    serializeJson(doc, message);
+    addDevice(true);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
-    // Конфигурация для температуры 2
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_temp2/config", 
+
+    // ── Температура 2 (BMP280) ─────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_temp2/config",
              mqtt_discovery_prefix, uniqueId.c_str());
-    
     doc.clear();
-    doc["name"] = "Температура 2";
-    doc["unique_id"] = uniqueId + "_temp2";
-    doc["device_class"] = "temperature";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Температура 2";
+    doc["unique_id"]           = uniqueId + "_temp2";
+    doc["device_class"]        = "temperature";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "°C";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.temperature2 }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_meteo_" + String(deviceId) + "\"]";
-    device["name"] = "LoRa Метеодатчик " + String(deviceId);
-    device["manufacturer"] = "Timofey Sobolev";
-    device["model"] = "LoRa Метеодатчик";
-    device["sw_version"] = "1.0";
-    
-    serializeJson(doc, message);
+    doc["state_topic"]         = stateTopic;
+    doc["value_template"]      = "{{ value_json.temperature2 }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
-    // Конфигурация для влажности
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_humidity/config", 
+
+    // ── Влажность (AHT20) ─────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_humidity/config",
              mqtt_discovery_prefix, uniqueId.c_str());
-    
     doc.clear();
-    doc["name"] = "Влажность";
-    doc["unique_id"] = uniqueId + "_humidity";
-    doc["device_class"] = "humidity";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Влажность";
+    doc["unique_id"]           = uniqueId + "_humidity";
+    doc["device_class"]        = "humidity";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "%";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.humidity }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_meteo_" + String(deviceId) + "\"]";
-    
-    serializeJson(doc, message);
+    doc["state_topic"]         = stateTopic;
+    doc["value_template"]      = "{{ value_json.humidity }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
-    // Конфигурация для давления
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_pressure/config", 
+
+    // ── Давление (BMP280) ─────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_pressure/config",
              mqtt_discovery_prefix, uniqueId.c_str());
-    
     doc.clear();
-    doc["name"] = "Давление";
-    doc["unique_id"] = uniqueId + "_pressure";
-    doc["device_class"] = "pressure";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Давление";
+    doc["unique_id"]           = uniqueId + "_pressure";
+    doc["device_class"]        = "pressure";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "hPa";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.pressure }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_meteo_" + String(deviceId) + "\"]";
-    
-    serializeJson(doc, message);
+    doc["state_topic"]         = stateTopic;
+    doc["value_template"]      = "{{ value_json.pressure }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
-    // Конфигурация для батареи
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_battery/config", 
+
+    // ── Батарея ────────────────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_battery/config",
              mqtt_discovery_prefix, uniqueId.c_str());
-    
     doc.clear();
-    doc["name"] = "Батарея";
-    doc["unique_id"] = uniqueId + "_battery";
-    doc["device_class"] = "battery";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Батарея";
+    doc["unique_id"]           = uniqueId + "_battery";
+    doc["device_class"]        = "battery";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "%";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.battery }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_meteo_" + String(deviceId) + "\"]";
-    
-    serializeJson(doc, message);
+    doc["state_topic"]         = stateTopic;
+    doc["value_template"]      = "{{ value_json.battery }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
-    // Конфигурация для RSSI
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_rssi/config", 
+
+    // ── RSSI ───────────────────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_rssi/config",
              mqtt_discovery_prefix, uniqueId.c_str());
-    
     doc.clear();
-    doc["name"] = "Уровень сигнала";
-    doc["unique_id"] = uniqueId + "_rssi";
-    doc["device_class"] = "signal_strength";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Уровень сигнала";
+    doc["unique_id"]           = uniqueId + "_rssi";
+    doc["device_class"]        = "signal_strength";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "dBm";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.rssi }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_meteo_" + String(deviceId) + "\"]";
-    
-    // Сенсор флагов
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_flags/config", 
-            mqtt_discovery_prefix, uniqueId.c_str());
-
-    doc.clear();
-    doc["name"] = "Флаги";
-    doc["unique_id"] = uniqueId + "_flags";
-    doc["icon"] = "mdi:flag";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.flags }}";
-    doc["availability_topic"] = "lora_hub/status";
-
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_meteo_" + String(deviceId) + "\"]";
-
-    serializeJson(doc, message);
+    doc["state_topic"]         = stateTopic;
+    doc["value_template"]      = "{{ value_json.rssi }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));   // ← был пропущен publish!
     mqtt_client.publish(topic, message, true);
-    
+
+    // ── Флаги ──────────────────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_flags/config",
+             mqtt_discovery_prefix, uniqueId.c_str());
+    doc.clear();
+    doc["name"]               = "Флаги";
+    doc["unique_id"]          = uniqueId + "_flags";
+    doc["icon"]               = "mdi:flag";
+    doc["state_topic"]        = stateTopic;
+    doc["value_template"]     = "{{ value_json.flags }}";
+    doc["availability_topic"] = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
+    mqtt_client.publish(topic, message, true);
+
     Serial.println("[MQTT] Опубликована конфигурация автообнаружения для метеодатчика " + String(deviceId));
 }
 
 // Публикация конфигурации автообнаружения для датчика электросети
 void publishPowerDiscovery(uint16_t deviceId) {
-    DynamicJsonDocument doc(1024);
+    DynamicJsonDocument doc(1536);
     String uniqueId = getUniqueId("power", deviceId);
+    String stateTopic = "lora_hub/sensor/" + uniqueId + "/state";
     char topic[100];
-    char message[512];
-    
-    // Создаём конфигурацию для каждой фазы и каждого параметра
+    char message[1024];
+
+    // Добавляет device.identifiers как JSON-массив (HA требует массив, не строку).
+    auto addDevice = [&](bool fullInfo) {
+        JsonObject dev = doc.createNestedObject("device");
+        JsonArray ids = dev.createNestedArray("identifiers");
+        ids.add("lora_power_" + String(deviceId));
+        if (fullInfo) {
+            dev["name"]         = "LoRa Датчик электросети " + String(deviceId);
+            dev["manufacturer"] = "Timofey Sobolev";
+            dev["model"]        = "LoRa Датчик электросети";
+            dev["sw_version"]   = "1.0";
+        }
+    };
+
+    // ── Данные по каждой фазе (3 итерации) ────────────────────────────────
     for (int phase = 1; phase <= 3; phase++) {
-        int idx = phase - 1;
-        
-        // Напряжение
-        snprintf(topic, sizeof(topic), "%s/sensor/%s_voltage%d/config", 
-                mqtt_discovery_prefix, uniqueId.c_str(), phase);
-        
+        // Напряжение — в первой фазе публикуем полный device-блок
+        snprintf(topic, sizeof(topic), "%s/sensor/%s_voltage%d/config",
+                 mqtt_discovery_prefix, uniqueId.c_str(), phase);
         doc.clear();
-        doc["name"] = "Напряжение фаза " + String(phase);
-        doc["unique_id"] = uniqueId + "_voltage" + String(phase);
-        doc["device_class"] = "voltage";
-        doc["state_class"] = "measurement";
-        doc["unit_of_measurement"] = "V";
-        doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-        doc["value_template"] = "{{ value_json.voltage" + String(phase) + " }}";
-        doc["availability_topic"] = "lora_hub/status";
-        
-        // Добавляем информацию об устройстве
-        JsonObject device = doc.createNestedObject("device");
-        device["identifiers"] = "[\"lora_power_" + String(deviceId) + "\"]";
-        device["name"] = "LoRa Датчик электросети " + String(deviceId);
-        device["manufacturer"] = "Timofey Sobolev";
-        device["model"] = "LoRa Датчик электросети";
-        device["sw_version"] = "1.0";
-        
-        serializeJson(doc, message);
+        doc["name"]                  = "Напряжение фаза " + String(phase);
+        doc["unique_id"]             = uniqueId + "_voltage" + String(phase);
+        doc["device_class"]          = "voltage";
+        doc["state_class"]           = "measurement";
+        doc["unit_of_measurement"]   = "V";
+        doc["state_topic"]           = stateTopic;
+        doc["value_template"]        = "{{ value_json.voltage" + String(phase) + " }}";
+        doc["availability_topic"]    = "lora_hub/status";
+        doc["payload_available"]     = "online";
+        doc["payload_not_available"] = "offline";
+        addDevice(phase == 1);
+        serializeJson(doc, message, sizeof(message));
         mqtt_client.publish(topic, message, true);
-        
+
         // Ток
-        snprintf(topic, sizeof(topic), "%s/sensor/%s_current%d/config", 
-                mqtt_discovery_prefix, uniqueId.c_str(), phase);
-        
+        snprintf(topic, sizeof(topic), "%s/sensor/%s_current%d/config",
+                 mqtt_discovery_prefix, uniqueId.c_str(), phase);
         doc.clear();
-        doc["name"] = "Ток фаза " + String(phase);
-        doc["unique_id"] = uniqueId + "_current" + String(phase);
-        doc["device_class"] = "current";
-        doc["state_class"] = "measurement";
+        doc["name"]                = "Ток фаза " + String(phase);
+        doc["unique_id"]           = uniqueId + "_current" + String(phase);
+        doc["device_class"]        = "current";
+        doc["state_class"]         = "measurement";
         doc["unit_of_measurement"] = "A";
-        doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-        doc["value_template"] = "{{ value_json.current" + String(phase) + " }}";
-        doc["availability_topic"] = "lora_hub/status";
-        
-        // Используем то же устройство
-        device = doc.createNestedObject("device");
-        device["identifiers"] = "[\"lora_power_" + String(deviceId) + "\"]";
-        
-        serializeJson(doc, message);
+        doc["state_topic"]         = stateTopic;
+        doc["value_template"]      = "{{ value_json.current" + String(phase) + " }}";
+        doc["availability_topic"]  = "lora_hub/status";
+        addDevice(false);
+        serializeJson(doc, message, sizeof(message));
         mqtt_client.publish(topic, message, true);
-        
+
         // Мощность
-        snprintf(topic, sizeof(topic), "%s/sensor/%s_power%d/config", 
-                mqtt_discovery_prefix, uniqueId.c_str(), phase);
-        
+        snprintf(topic, sizeof(topic), "%s/sensor/%s_power%d/config",
+                 mqtt_discovery_prefix, uniqueId.c_str(), phase);
         doc.clear();
-        doc["name"] = "Мощность фаза " + String(phase);
-        doc["unique_id"] = uniqueId + "_power" + String(phase);
-        doc["device_class"] = "power";
-        doc["state_class"] = "measurement";
+        doc["name"]                = "Мощность фаза " + String(phase);
+        doc["unique_id"]           = uniqueId + "_power" + String(phase);
+        doc["device_class"]        = "power";
+        doc["state_class"]         = "measurement";
         doc["unit_of_measurement"] = "W";
-        doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-        doc["value_template"] = "{{ value_json.power" + String(phase) + " }}";
-        doc["availability_topic"] = "lora_hub/status";
-        
-        // Используем то же устройство
-        device = doc.createNestedObject("device");
-        device["identifiers"] = "[\"lora_power_" + String(deviceId) + "\"]";
-        
-        serializeJson(doc, message);
+        doc["state_topic"]         = stateTopic;
+        doc["value_template"]      = "{{ value_json.power" + String(phase) + " }}";
+        doc["availability_topic"]  = "lora_hub/status";
+        addDevice(false);
+        serializeJson(doc, message, sizeof(message));
         mqtt_client.publish(topic, message, true);
-        
-        // Энергия (счетчик)
-        snprintf(topic, sizeof(topic), "%s/sensor/%s_energy%d/config", 
-                mqtt_discovery_prefix, uniqueId.c_str(), phase);
-        
+
+        // Энергия
+        snprintf(topic, sizeof(topic), "%s/sensor/%s_energy%d/config",
+                 mqtt_discovery_prefix, uniqueId.c_str(), phase);
         doc.clear();
-        doc["name"] = "Энергия фаза " + String(phase);
-        doc["unique_id"] = uniqueId + "_energy" + String(phase);
-        doc["device_class"] = "energy";
-        doc["state_class"] = "total_increasing";
+        doc["name"]                = "Энергия фаза " + String(phase);
+        doc["unique_id"]           = uniqueId + "_energy" + String(phase);
+        doc["device_class"]        = "energy";
+        doc["state_class"]         = "total_increasing";
         doc["unit_of_measurement"] = "kWh";
-        doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-        doc["value_template"] = "{{ value_json.energy" + String(phase) + " }}";
-        doc["availability_topic"] = "lora_hub/status";
-        
-        // Используем то же устройство
-        device = doc.createNestedObject("device");
-        device["identifiers"] = "[\"lora_power_" + String(deviceId) + "\"]";
-        
-        serializeJson(doc, message);
+        doc["state_topic"]         = stateTopic;
+        doc["value_template"]      = "{{ value_json.energy" + String(phase) + " }}";
+        doc["availability_topic"]  = "lora_hub/status";
+        addDevice(false);
+        serializeJson(doc, message, sizeof(message));
         mqtt_client.publish(topic, message, true);
-        
+
         // Коэффициент мощности
-        snprintf(topic, sizeof(topic), "%s/sensor/%s_power_factor%d/config", 
-                mqtt_discovery_prefix, uniqueId.c_str(), phase);
-        
+        snprintf(topic, sizeof(topic), "%s/sensor/%s_power_factor%d/config",
+                 mqtt_discovery_prefix, uniqueId.c_str(), phase);
         doc.clear();
-        doc["name"] = "Коэффициент мощности фаза " + String(phase);
-        doc["unique_id"] = uniqueId + "_power_factor" + String(phase);
-        doc["state_class"] = "measurement";
-        doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-        doc["value_template"] = "{{ value_json.power_factor" + String(phase) + " }}";
+        doc["name"]               = "Коэффициент мощности фаза " + String(phase);
+        doc["unique_id"]          = uniqueId + "_power_factor" + String(phase);
+        doc["state_class"]        = "measurement";
+        doc["state_topic"]        = stateTopic;
+        doc["value_template"]     = "{{ value_json.power_factor" + String(phase) + " }}";
         doc["availability_topic"] = "lora_hub/status";
-        
-        // Используем то же устройство
-        device = doc.createNestedObject("device");
-        device["identifiers"] = "[\"lora_power_" + String(deviceId) + "\"]";
-        
-        serializeJson(doc, message);
+        addDevice(false);
+        serializeJson(doc, message, sizeof(message));
         mqtt_client.publish(topic, message, true);
     }
-    
-    // Частота сети
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_frequency/config", 
-            mqtt_discovery_prefix, uniqueId.c_str());
-    
+
+    // ── Частота сети ───────────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_frequency/config",
+             mqtt_discovery_prefix, uniqueId.c_str());
     doc.clear();
-    doc["name"] = "Частота сети";
-    doc["unique_id"] = uniqueId + "_frequency";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Частота сети";
+    doc["unique_id"]           = uniqueId + "_frequency";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "Hz";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.frequency }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    JsonObject device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_power_" + String(deviceId) + "\"]";
-    
-    serializeJson(doc, message);
+    doc["state_topic"]         = stateTopic;
+    doc["value_template"]      = "{{ value_json.frequency }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
-    // Батарея
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_battery/config", 
-            mqtt_discovery_prefix, uniqueId.c_str());
-    
+
+    // ── Батарея ────────────────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_battery/config",
+             mqtt_discovery_prefix, uniqueId.c_str());
     doc.clear();
-    doc["name"] = "Батарея";
-    doc["unique_id"] = uniqueId + "_battery";
-    doc["device_class"] = "battery";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Батарея";
+    doc["unique_id"]           = uniqueId + "_battery";
+    doc["device_class"]        = "battery";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "%";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.battery }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_power_" + String(deviceId) + "\"]";
-    
-    serializeJson(doc, message);
+    doc["state_topic"]         = stateTopic;
+    doc["value_template"]      = "{{ value_json.battery }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
-    // RSSI
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_rssi/config", 
-            mqtt_discovery_prefix, uniqueId.c_str());
-    
+
+    // ── RSSI ───────────────────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_rssi/config",
+             mqtt_discovery_prefix, uniqueId.c_str());
     doc.clear();
-    doc["name"] = "Уровень сигнала";
-    doc["unique_id"] = uniqueId + "_rssi";
-    doc["device_class"] = "signal_strength";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Уровень сигнала";
+    doc["unique_id"]           = uniqueId + "_rssi";
+    doc["device_class"]        = "signal_strength";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "dBm";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.rssi }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_power_" + String(deviceId) + "\"]";
-    
-    // Сенсор флагов
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_flags/config", 
-            mqtt_discovery_prefix, uniqueId.c_str());
-
-    doc.clear();
-    doc["name"] = "Флаги";
-    doc["unique_id"] = uniqueId + "_flags";
-    doc["icon"] = "mdi:flag";
-    doc["state_topic"] = "lora_hub/sensor/" + uniqueId + "/state";
-    doc["value_template"] = "{{ value_json.flags }}";
-    doc["availability_topic"] = "lora_hub/status";
-
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_power_" + String(deviceId) + "\"]";
-
-    serializeJson(doc, message);
+    doc["state_topic"]         = stateTopic;
+    doc["value_template"]      = "{{ value_json.rssi }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));   // ← был пропущен publish!
     mqtt_client.publish(topic, message, true);
-    
+
+    // ── Флаги ──────────────────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_flags/config",
+             mqtt_discovery_prefix, uniqueId.c_str());
+    doc.clear();
+    doc["name"]               = "Флаги";
+    doc["unique_id"]          = uniqueId + "_flags";
+    doc["icon"]               = "mdi:flag";
+    doc["state_topic"]        = stateTopic;
+    doc["value_template"]     = "{{ value_json.flags }}";
+    doc["availability_topic"] = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
+    mqtt_client.publish(topic, message, true);
+
     Serial.println("[MQTT] Опубликована конфигурация автообнаружения для датчика электросети " + String(deviceId));
 }
 
-// Публикация конфигурации автообнаружения для хаба
 void publishHubDiscovery() {
-    DynamicJsonDocument doc(1024);
+    DynamicJsonDocument doc(1536);
     String uniqueId = "lora_hub";
     char topic[100];
-    char message[512];
-    
-    // Добавляем информацию об устройстве
-    JsonObject device;
-    
-    // Конфигурация для свободной памяти - первый сенсор, инициализируем устройство здесь
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_free_heap/config", 
+    char message[1024];
+
+    auto addDevice = [&](bool fullInfo) {
+        JsonObject dev = doc.createNestedObject("device");
+        JsonArray ids = dev.createNestedArray("identifiers");
+        ids.add("lora_hub_main");
+        if (fullInfo) {
+            dev["name"]         = "LoRa Hub";
+            dev["manufacturer"] = "Timofey Sobolev";
+            dev["model"]        = "LoRa Hub ESP32-S3";
+            dev["sw_version"]   = "1.0";
+        }
+    };
+
+    // ── Свободная память ───────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_free_heap/config",
              mqtt_discovery_prefix, uniqueId.c_str());
-    
     doc.clear();
-    doc["name"] = "Свободная память хаба";
-    doc["unique_id"] = uniqueId + "_free_heap";
-    doc["icon"] = "mdi:memory";
-    doc["state_class"] = "measurement";
-    doc["unit_of_measurement"] = "bytes";
-    doc["state_topic"] = "lora_hub/system/state";
-    doc["value_template"] = "{{ value_json.free_heap }}";
-    doc["availability_topic"] = "lora_hub/status";
-    doc["payload_available"] = "online";
+    doc["name"]                  = "Свободная память хаба";
+    doc["unique_id"]             = uniqueId + "_free_heap";
+    doc["icon"]                  = "mdi:memory";
+    doc["state_class"]           = "measurement";
+    doc["unit_of_measurement"]   = "bytes";
+    doc["state_topic"]           = "lora_hub/system/state";
+    doc["value_template"]        = "{{ value_json.free_heap }}";
+    doc["availability_topic"]    = "lora_hub/status";
+    doc["payload_available"]     = "online";
     doc["payload_not_available"] = "offline";
-    
-    // Добавляем информацию об устройстве
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_hub_main\"]";
-    device["name"] = "LoRa Hub";
-    device["manufacturer"] = "Timofey Sobolev";
-    device["model"] = "LoRa Hub ESP32-S3";
-    device["sw_version"] = "1.0";
-    
-    serializeJson(doc, message);
+    addDevice(true);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
-    // Конфигурация для RSSI WiFi
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_wifi_rssi/config", 
+
+    // ── WiFi RSSI ─────────────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_wifi_rssi/config",
              mqtt_discovery_prefix, uniqueId.c_str());
-    
     doc.clear();
-    doc["name"] = "Уровень сигнала WiFi";
-    doc["unique_id"] = uniqueId + "_wifi_rssi";
-    doc["device_class"] = "signal_strength";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Уровень сигнала WiFi";
+    doc["unique_id"]           = uniqueId + "_wifi_rssi";
+    doc["device_class"]        = "signal_strength";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "dBm";
-    doc["state_topic"] = "lora_hub/system/state";
-    doc["value_template"] = "{{ value_json.wifi_rssi }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_hub_main\"]";
-    
-    serializeJson(doc, message);
+    doc["state_topic"]         = "lora_hub/system/state";
+    doc["value_template"]      = "{{ value_json.wifi_rssi }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
-    // Конфигурация для времени работы
-    snprintf(topic, sizeof(topic), "%s/sensor/%s_uptime/config", 
+
+    // ── Время работы ──────────────────────────────────────────────────────
+    snprintf(topic, sizeof(topic), "%s/sensor/%s_uptime/config",
              mqtt_discovery_prefix, uniqueId.c_str());
-    
     doc.clear();
-    doc["name"] = "Время работы хаба";
-    doc["unique_id"] = uniqueId + "_uptime";
-    doc["icon"] = "mdi:clock-outline";
-    doc["state_class"] = "measurement";
+    doc["name"]                = "Время работы хаба";
+    doc["unique_id"]           = uniqueId + "_uptime";
+    doc["icon"]                = "mdi:clock-outline";
+    doc["state_class"]         = "measurement";
     doc["unit_of_measurement"] = "s";
-    doc["state_topic"] = "lora_hub/system/state";
-    doc["value_template"] = "{{ value_json.uptime }}";
-    doc["availability_topic"] = "lora_hub/status";
-    
-    // Используем то же устройство
-    device = doc.createNestedObject("device");
-    device["identifiers"] = "[\"lora_hub_main\"]";
-    
-    serializeJson(doc, message);
+    doc["state_topic"]         = "lora_hub/system/state";
+    doc["value_template"]      = "{{ value_json.uptime }}";
+    doc["availability_topic"]  = "lora_hub/status";
+    addDevice(false);
+    serializeJson(doc, message, sizeof(message));
     mqtt_client.publish(topic, message, true);
-    
+
     Serial.println("[MQTT] Опубликована конфигурация автообнаружения для хаба");
 }
 
@@ -1638,307 +1618,152 @@ void handleRoot() {
     
     strncat(html, sysInfo, htmlLen - strlen(html) - 1);
     
-    // Метеоданные
-    strncat(html, "<div class='sensor-box'>", htmlLen - strlen(html) - 1);
-    strncat(html, "<h2>Метеодатчик</h2>", htmlLen - strlen(html) - 1);
-    
-    // Захват мьютекса для безопасного доступа к данным
+    // ── Метеодатчики (по одному блоку на каждый активный слот) ──────────────
     if (xSemaphoreTake(meteoDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (lastMeteoData.valid) {
-            char meteoInfo[1024];
-            snprintf(meteoInfo, sizeof(meteoInfo),
-                "<ul>"
-                "<li><strong>Устройство:</strong> %u</li>"
-                "<li><strong>Время датчика:</strong> %s</li>"
-                "<li><strong>Температура 1:</strong> %.1f °C</li>"
-                "<li><strong>Температура 2:</strong> %.1f °C</li>"
+        bool anyMeteo = false;
+        for (int si = 0; si < MAX_METEO_DEVICES; si++) {
+            if (!meteoDevices[si].valid) continue;
+            anyMeteo = true;
+            MeteoDeviceSlot& d = meteoDevices[si];
+
+            char hdr[128];
+            snprintf(hdr, sizeof(hdr),
+                "<div class='sensor-box'><h2>Метеодатчик 0x%04X</h2><ul>", d.deviceId);
+            strncat(html, hdr, htmlLen - strlen(html) - 1);
+
+            char info[512];
+            snprintf(info, sizeof(info),
+                "<li><strong>Время:</strong> %s</li>"
+                "<li><strong>Темп 1:</strong> %.1f °C</li>"
+                "<li><strong>Темп 2:</strong> %.1f °C</li>"
                 "<li><strong>Влажность:</strong> %.1f %%</li>"
                 "<li><strong>Давление:</strong> %.1f hPa</li>",
-                lastMeteoData.deviceId, 
-                formatTime(lastMeteoData.timestamp).c_str(),
-                lastMeteoData.temperature1,
-                lastMeteoData.temperature2,
-                lastMeteoData.humidity,
-                lastMeteoData.pressure);
-                
-            strncat(html, meteoInfo, htmlLen - strlen(html) - 1);
-            
-            // Отображение заряда батареи с индикацией цветом
-            String batteryClass = "ok";
-            if (lastMeteoData.battery < 15) {
-                batteryClass = "error";
-            } else if (lastMeteoData.battery < 30) {
-                batteryClass = "warning";
-            }
-            
-            char batteryInfo[256];
-            snprintf(batteryInfo, sizeof(batteryInfo),
+                formatTime(d.timestamp).c_str(),
+                d.temperature1, d.temperature2, d.humidity, d.pressure);
+            strncat(html, info, htmlLen - strlen(html) - 1);
+
+            const char* batClass = (d.battery < 15) ? "error" : (d.battery < 30) ? "warning" : "ok";
+            const char* batLabel = (d.flags & FLAG_USB_POWER) ? "USB" :
+                                   (d.flags & FLAG_LOW_BATTERY) ? "НИЗКИЙ" : "OK";
+            char bat[128];
+            snprintf(bat, sizeof(bat),
                 "<li><strong>Батарея:</strong> %d%% <span class='%s status'>%s</span></li>",
-                lastMeteoData.battery, 
-                batteryClass.c_str(),
-                ((lastMeteoData.flags & FLAG_USB_POWER) ? "USB" : 
-                ((lastMeteoData.flags & FLAG_LOW_BATTERY) ? "НИЗКИЙ" : "OK")));
-            
-            strncat(html, batteryInfo, htmlLen - strlen(html) - 1);
-            
-            // Расшифровка флагов
-            char flagsInfo[512];
-            snprintf(flagsInfo, sizeof(flagsInfo),
-                "<li><strong>Флаги:</strong> 0x%02X"
-                "<ul>",
-                lastMeteoData.flags);
-            
-            strncat(html, flagsInfo, htmlLen - strlen(html) - 1);
-            
-            if (lastMeteoData.flags & FLAG_FIRST_BOOT) {
-                strncat(html, "<li>Первая загрузка</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastMeteoData.flags & FLAG_USB_POWER) {
-                strncat(html, "<li>Питание от USB</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastMeteoData.flags & FLAG_LOW_BATTERY) {
-                strncat(html, "<li class='error'>Низкий заряд батареи</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastMeteoData.flags & FLAG_AHT_ERROR) {
-                strncat(html, "<li class='error'>Ошибка датчика температуры/влажности</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastMeteoData.flags & FLAG_BMP_ERROR) {
-                strncat(html, "<li class='error'>Ошибка датчика давления</li>", htmlLen - strlen(html) - 1);
-            }
-            
-            strncat(html, "</ul></li>", htmlLen - strlen(html) - 1);
-            
-            // Уровень сигнала с индикацией цветом
-            String rssiClass = "ok";
-            if (lastMeteoData.rssi < -100) {
-                rssiClass = "error";
-            } else if (lastMeteoData.rssi < -85) {
-                rssiClass = "warning";
-            }
-            
-            char rssiInfo[256];
-            snprintf(rssiInfo, sizeof(rssiInfo),
-                "<li><strong>RSSI:</strong> %d dBm <span class='%s status'>%s</span></li>"
-                "</ul>",
-                lastMeteoData.rssi,
-                rssiClass.c_str(),
-                (lastMeteoData.rssi < -100 ? "ПЛОХОЙ" : 
-                (lastMeteoData.rssi < -85 ? "СЛАБЫЙ" : "ХОРОШИЙ")));
-            
-            strncat(html, rssiInfo, htmlLen - strlen(html) - 1);
-            
-            // Команды для метеодатчика
-            strncat(html, "<div class='command'>"
-                    "<h3>Управление метеодатчиком</h3>"
-                    
-                    "<form action='/cmd' method='GET'>"
-                    "<input type='hidden' name='device' value='meteo'>"
-                    "<input type='hidden' name='cmd' value='clear_queue'>"
-                    "<button class='btn' type='submit'>Очистить очередь</button>"
-                    "</form><br>"
-                    
-                    "<form action='/cmd' method='GET'>"
-                    "<input type='hidden' name='device' value='meteo'>"
-                    "<input type='hidden' name='cmd' value='set_interval'>"
-                    "<label>Интервал отправки (сек):</label> "
-                    "<input type='number' name='param' min='10' max='86400' value='60' required> "
-                    "<button class='btn' type='submit'>Установить</button>"
-                    "</form>"
-                    
-                    "</div>", htmlLen - strlen(html) - 1);
-        } else {
-            strncat(html, "<p>Нет принятых данных.</p>", htmlLen - strlen(html) - 1);
+                d.battery, batClass, batLabel);
+            strncat(html, bat, htmlLen - strlen(html) - 1);
+
+            const char* rssiClass = (d.rssi < -100) ? "error" : (d.rssi < -85) ? "warning" : "ok";
+            const char* rssiLabel = (d.rssi < -100) ? "ПЛОХОЙ" : (d.rssi < -85) ? "СЛАБЫЙ" : "ХОРОШИЙ";
+            char rssi[128];
+            snprintf(rssi, sizeof(rssi),
+                "<li><strong>RSSI:</strong> %d dBm <span class='%s status'>%s</span></li></ul>",
+                d.rssi, rssiClass, rssiLabel);
+            strncat(html, rssi, htmlLen - strlen(html) - 1);
+
+            // Команды (deviceId передаётся как hex)
+            char cmds[512];
+            snprintf(cmds, sizeof(cmds),
+                "<div class='command'><h3>Управление</h3>"
+                "<form action='/cmd' method='GET'>"
+                "<input type='hidden' name='device' value='meteo'>"
+                "<input type='hidden' name='deviceId' value='%04X'>"
+                "<input type='hidden' name='cmd' value='clear_queue'>"
+                "<button class='btn' type='submit'>Очистить очередь</button></form><br>"
+                "<form action='/cmd' method='GET'>"
+                "<input type='hidden' name='device' value='meteo'>"
+                "<input type='hidden' name='deviceId' value='%04X'>"
+                "<input type='hidden' name='cmd' value='set_interval'>"
+                "<label>Интервал (сек):</label> "
+                "<input type='number' name='param' min='10' max='86400' value='60' required> "
+                "<button class='btn' type='submit'>Установить</button></form></div>",
+                d.deviceId, d.deviceId);
+            strncat(html, cmds, htmlLen - strlen(html) - 1);
+            strncat(html, "</div>", htmlLen - strlen(html) - 1);
+        }
+        if (!anyMeteo) {
+            strncat(html, "<div class='sensor-box'><h2>Метеодатчик</h2><p>Нет данных</p></div>",
+                    htmlLen - strlen(html) - 1);
         }
         xSemaphoreGive(meteoDataMutex);
     } else {
-        strncat(html, "<p>Не удалось получить доступ к данным</p>", htmlLen - strlen(html) - 1);
+        strncat(html, "<div class='sensor-box'><p>Ошибка доступа к данным</p></div>",
+                htmlLen - strlen(html) - 1);
     }
-    
-    strncat(html, "</div>", htmlLen - strlen(html) - 1);
 
-    // Данные электросети
-    strncat(html, "<div class='sensor-box'>", htmlLen - strlen(html) - 1);
-    strncat(html, "<h2>Датчик электросети</h2>", htmlLen - strlen(html) - 1);
-    
-    // Захват мьютекса для безопасного доступа к данным электросети
+    // ── Датчики электросети ──────────────────────────────────────────────────
     if (xSemaphoreTake(powerDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (lastPowerData.valid) {
-            char powerInfo[1024];
-            snprintf(powerInfo, sizeof(powerInfo),
-                "<ul>"
-                "<li><strong>Устройство:</strong> %u</li>"
-                "<li><strong>Время датчика:</strong> %s</li>"
-                "<li><strong>Частота сети:</strong> %.2f Гц</li>",
-                lastPowerData.deviceId, 
-                formatTime(lastPowerData.timestamp).c_str(),
-                lastPowerData.frequency);
-                
-            strncat(html, powerInfo, htmlLen - strlen(html) - 1);
-            
-            // Фаза 1
-            char phase1Info[512];
-            snprintf(phase1Info, sizeof(phase1Info),
-                "<li><strong>Фаза 1:</strong>"
-                "<ul class='phase'>"
-                "<li>Напряжение: %.1f В</li>"
-                "<li>Ток: %.3f А</li>"
-                "<li>Мощность: %.1f Вт</li>"
-                "<li>Энергия: %.3f кВтч</li>"
-                "<li>Коэф. мощности: %.3f</li>"
-                "</ul></li>",
-                lastPowerData.voltage[0],
-                lastPowerData.current[0],
-                lastPowerData.power[0],
-                lastPowerData.energy[0],
-                lastPowerData.powerFactor[0]);
-                
-            strncat(html, phase1Info, htmlLen - strlen(html) - 1);
-            
-            // Фаза 2
-            char phase2Info[512];
-            snprintf(phase2Info, sizeof(phase2Info),
-                "<li><strong>Фаза 2:</strong>"
-                "<ul class='phase'>"
-                "<li>Напряжение: %.1f В</li>"
-                "<li>Ток: %.3f А</li>"
-                "<li>Мощность: %.1f Вт</li>"
-                "<li>Энергия: %.3f кВтч</li>"
-                "<li>Коэф. мощности: %.3f</li>"
-                "</ul></li>",
-                lastPowerData.voltage[1],
-                lastPowerData.current[1],
-                lastPowerData.power[1],
-                lastPowerData.energy[1],
-                lastPowerData.powerFactor[1]);
-                
-            strncat(html, phase2Info, htmlLen - strlen(html) - 1);
-            
-            // Фаза 3
-            char phase3Info[512];
-            snprintf(phase3Info, sizeof(phase3Info),
-                "<li><strong>Фаза 3:</strong>"
-                "<ul class='phase'>"
-                "<li>Напряжение: %.1f В</li>"
-                "<li>Ток: %.3f А</li>"
-                "<li>Мощность: %.1f Вт</li>"
-                "<li>Энергия: %.3f кВтч</li>"
-                "<li>Коэф. мощности: %.3f</li>"
-                "</ul></li>",
-                lastPowerData.voltage[2],
-                lastPowerData.current[2],
-                lastPowerData.power[2],
-                lastPowerData.energy[2],
-                lastPowerData.powerFactor[2]);
-                
-            strncat(html, phase3Info, htmlLen - strlen(html) - 1);
-            
-            // Отображение заряда батареи с индикацией цветом
-            String batteryClass = "ok";
-            if (lastPowerData.battery < 15) {
-                batteryClass = "error";
-            } else if (lastPowerData.battery < 30) {
-                batteryClass = "warning";
+        bool anyPower = false;
+        for (int si = 0; si < MAX_POWER_DEVICES; si++) {
+            if (!powerDevices[si].valid) continue;
+            anyPower = true;
+            PowerDeviceSlot& d = powerDevices[si];
+
+            char hdr[128];
+            snprintf(hdr, sizeof(hdr),
+                "<div class='sensor-box'><h2>Датчик эл.сети 0x%04X</h2><ul>"
+                "<li><strong>Время:</strong> %s</li>"
+                "<li><strong>Частота:</strong> %.2f Гц</li>",
+                d.deviceId, formatTime(d.timestamp).c_str(), d.frequency);
+            strncat(html, hdr, htmlLen - strlen(html) - 1);
+
+            for (int ph = 0; ph < 3; ph++) {
+                char phInfo[256];
+                snprintf(phInfo, sizeof(phInfo),
+                    "<li><strong>Фаза %d:</strong><ul class='phase'>"
+                    "<li>Напряжение: %.1f В</li>"
+                    "<li>Ток: %.3f А</li>"
+                    "<li>Мощность: %.1f Вт</li>"
+                    "<li>Энергия: %.3f кВтч</li>"
+                    "<li>КМ: %.3f</li></ul></li>",
+                    ph+1, d.voltage[ph], d.current[ph],
+                    d.power[ph], d.energy[ph], d.powerFactor[ph]);
+                strncat(html, phInfo, htmlLen - strlen(html) - 1);
             }
-            
-            char batteryInfo[256];
-            snprintf(batteryInfo, sizeof(batteryInfo),
-                "<li><strong>Батарея:</strong> %d%% <span class='%s status'>%s</span></li>",
-                lastPowerData.battery,
-                batteryClass.c_str(),
-                ((lastPowerData.flags & FLAG_USB_POWER) ? "USB" : 
-                ((lastPowerData.flags & FLAG_LOW_BATTERY) ? "НИЗКИЙ" : "OK")));
-                
-            strncat(html, batteryInfo, htmlLen - strlen(html) - 1);
-            
-            // Расшифровка флагов для датчика электросети
-            char flagsInfo[512];
-            snprintf(flagsInfo, sizeof(flagsInfo),
-                "<li><strong>Флаги:</strong> 0x%02X"
-                "<ul>",
-                lastPowerData.flags);
-                
-            strncat(html, flagsInfo, htmlLen - strlen(html) - 1);
-            
-            if (lastPowerData.flags & FLAG_FIRST_BOOT) {
-                strncat(html, "<li>Первая загрузка</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastPowerData.flags & FLAG_USB_POWER) {
-                strncat(html, "<li>Питание от USB</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastPowerData.flags & FLAG_LOW_BATTERY) {
-                strncat(html, "<li class='error'>Низкий заряд батареи</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastPowerData.flags & FLAG_PHASE1_ERROR) {
-                strncat(html, "<li class='error'>Ошибка измерения фазы 1</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastPowerData.flags & FLAG_PHASE2_ERROR) {
-                strncat(html, "<li class='error'>Ошибка измерения фазы 2</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastPowerData.flags & FLAG_PHASE3_ERROR) {
-                strncat(html, "<li class='error'>Ошибка измерения фазы 3</li>", htmlLen - strlen(html) - 1);
-            }
-            if (lastPowerData.flags & FLAG_FREQ_ERROR) {
-                strncat(html, "<li class='error'>Ошибка измерения частоты</li>", htmlLen - strlen(html) - 1);
-            }
-            
-            strncat(html, "</ul></li>", htmlLen - strlen(html) - 1);
-            
-            // Уровень сигнала с индикацией для датчика электросети
-            String rssiClass = "ok";
-            if (lastPowerData.rssi < -100) {
-                rssiClass = "error";
-            } else if (lastPowerData.rssi < -85) {
-                rssiClass = "warning";
-            }
-            
-            char rssiInfo[256];
-            snprintf(rssiInfo, sizeof(rssiInfo),
-                "<li><strong>RSSI:</strong> %d dBm <span class='%s status'>%s</span></li>"
-                "</ul>",
-                lastPowerData.rssi, 
-                rssiClass.c_str(),
-                (lastPowerData.rssi < -100 ? "ПЛОХОЙ" : 
-                (lastPowerData.rssi < -85 ? "СЛАБЫЙ" : "ХОРОШИЙ")));
-                
-            strncat(html, rssiInfo, htmlLen - strlen(html) - 1);
-            
-            // Команды для датчика электросети
-            strncat(html, "<div class='command'>"
-                    "<h3>Управление датчиком электросети</h3>"
-                    
-                    "<div style='display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px'>"
-                    
-                    "<form action='/cmd' method='GET'>"
-                    "<input type='hidden' name='device' value='power'>"
-                    "<input type='hidden' name='cmd' value='clear_queue'>"
-                    "<button class='btn' type='submit'>Очистить очередь</button>"
-                    "</form>"
-                    
-                    "<form action='/cmd' method='GET'>"
-                    "<input type='hidden' name='device' value='power'>"
-                    "<input type='hidden' name='cmd' value='reset_energy'>"
-                    "<button class='btn btn-warn' type='submit'>Сбросить счетчики</button>"
-                    "</form>"
-                    "</div>"
-                    
-                    "<form action='/cmd' method='GET'>"
-                    "<input type='hidden' name='device' value='power'>"
-                    "<input type='hidden' name='cmd' value='set_interval'>"
-                    "<label>Интервал отправки (сек):</label> "
-                    "<input type='number' name='param' min='10' max='86400' value='60' required> "
-                    "<button class='btn' type='submit'>Установить</button>"
-                    "</form>"
-                    
-                    "</div>", htmlLen - strlen(html) - 1);
-        } else {
-            strncat(html, "<p>Нет принятых данных.</p>", htmlLen - strlen(html) - 1);
+
+            const char* batClass = (d.battery < 15) ? "error" : (d.battery < 30) ? "warning" : "ok";
+            const char* rssiClass = (d.rssi < -100) ? "error" : (d.rssi < -85) ? "warning" : "ok";
+            char tail[256];
+            snprintf(tail, sizeof(tail),
+                "<li><strong>Батарея:</strong> %d%%</li>"
+                "<li><strong>RSSI:</strong> %d dBm <span class='%s status'>%s</span></li></ul>",
+                d.battery, d.rssi, rssiClass,
+                (d.rssi < -100) ? "ПЛОХОЙ" : (d.rssi < -85) ? "СЛАБЫЙ" : "ХОРОШИЙ");
+            strncat(html, tail, htmlLen - strlen(html) - 1);
+
+            char cmds[768];
+            snprintf(cmds, sizeof(cmds),
+                "<div class='command'><h3>Управление</h3>"
+                "<div style='display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px'>"
+                "<form action='/cmd' method='GET'>"
+                "<input type='hidden' name='device' value='power'>"
+                "<input type='hidden' name='deviceId' value='%04X'>"
+                "<input type='hidden' name='cmd' value='clear_queue'>"
+                "<button class='btn' type='submit'>Очистить очередь</button></form>"
+                "<form action='/cmd' method='GET'>"
+                "<input type='hidden' name='device' value='power'>"
+                "<input type='hidden' name='deviceId' value='%04X'>"
+                "<input type='hidden' name='cmd' value='reset_energy'>"
+                "<button class='btn btn-warn' type='submit'>Сбросить счётчики</button></form>"
+                "</div>"
+                "<form action='/cmd' method='GET'>"
+                "<input type='hidden' name='device' value='power'>"
+                "<input type='hidden' name='deviceId' value='%04X'>"
+                "<input type='hidden' name='cmd' value='set_interval'>"
+                "<label>Интервал (сек):</label> "
+                "<input type='number' name='param' min='10' max='86400' value='60' required> "
+                "<button class='btn' type='submit'>Установить</button></form></div>",
+                d.deviceId, d.deviceId, d.deviceId);
+            strncat(html, cmds, htmlLen - strlen(html) - 1);
+            strncat(html, "</div>", htmlLen - strlen(html) - 1);
+        }
+        if (!anyPower) {
+            strncat(html, "<div class='sensor-box'><h2>Датчик электросети</h2><p>Нет данных</p></div>",
+                    htmlLen - strlen(html) - 1);
         }
         xSemaphoreGive(powerDataMutex);
     } else {
-        strncat(html, "<p>Не удалось получить доступ к данным</p>", htmlLen - strlen(html) - 1);
+        strncat(html, "<div class='sensor-box'><p>Ошибка доступа к данным</p></div>",
+                htmlLen - strlen(html) - 1);
     }
-    
-    strncat(html, "</div>", htmlLen - strlen(html) - 1);
     
     // Информация о последнем обновлении
     char timeInfo[100];
@@ -1963,71 +1788,59 @@ void handleRoot() {
 
 // Обработка команд с веб-интерфейса (доработан для межъядерной синхронизации)
 void handleCommand() {
-    String device = server.arg("device");
-    String cmd = server.arg("cmd");
-    String param = server.arg("param");
-    uint32_t cmdParam = param.toInt();
-    
-    Serial.printf("[Web] Запрос команды: %s для %s (параметр: %s)\n", 
-                 cmd.c_str(), device.c_str(), param.c_str());
-    
+    String device  = server.arg("device");
+    String cmd     = server.arg("cmd");
+    String param   = server.arg("param");
+    String devIdS  = server.arg("deviceId");   // целевое устройство (0 = все данного типа)
+    uint32_t cmdParam  = param.toInt();
+    uint16_t targetId  = (uint16_t)strtoul(devIdS.c_str(), nullptr, 16); // hex-строка "1001"
+
+    Serial.printf("[Web] Cmd: %s dev: %s id: 0x%04X param: %s\n",
+                  cmd.c_str(), device.c_str(), targetId, param.c_str());
+
     uint8_t cmdCode = CMD_NONE;
-    bool validCommand = true;
-    
-    // Определение кода команды
-    if (cmd == "clear_queue") {
-        cmdCode = CMD_CLEAR_QUEUE;
-    }
+    bool valid = true;
+
+    if      (cmd == "clear_queue")  { cmdCode = CMD_CLEAR_QUEUE; }
     else if (cmd == "set_interval") {
         cmdCode = CMD_SET_INTERVAL;
-        // Проверяем диапазон
-        if (cmdParam < 10 || cmdParam > 86400) {
-            validCommand = false;
-        }
+        if (cmdParam < 10 || cmdParam > 86400) valid = false;
     }
-    else if (cmd == "reset_energy" && device == "power") {
-        cmdCode = CMD_RESET_ENERGY;
-    }
-    else if (cmd == "set_phases" && device == "power") {
-        cmdCode = CMD_SET_PHASES_CONFIG;
-    }
-    else {
-        validCommand = false;
-    }
-    
-    // Если команда валидная, отправляем ее в очередь для задачи LoRa
-    if (validCommand) {
-        QueueMessage msg;
-        
-        if (device == "meteo") {
-            msg.messageType = 1;  // Команда для метеодатчика
-        }
-        else if (device == "power") {
-            msg.messageType = 2;  // Команда для датчика электросети
-        }
-        else {
-            validCommand = false;
-        }
-        
-        if (validCommand) {
-            msg.cmdCode = cmdCode;
-            msg.cmdParam = cmdParam;
-            
-            // Отправляем в очередь
+    else if (cmd == "reset_energy"  && device == "power") { cmdCode = CMD_RESET_ENERGY; }
+    else if (cmd == "set_phases"    && device == "power") { cmdCode = CMD_SET_PHASES_CONFIG; }
+    else { valid = false; }
+
+    if (valid) {
+        QueueMessage msg = {};
+        if      (device == "meteo") msg.messageType = 1;
+        else if (device == "power") msg.messageType = 2;
+        else valid = false;
+
+        if (valid) {
+            msg.deviceId  = targetId;
+            msg.cmdCode   = cmdCode;
+            msg.cmdParam  = cmdParam;
+
             if (xQueueSend(networkToLoraQueue, &msg, pdMS_TO_TICKS(100)) != pdTRUE) {
                 Serial.println("[Web] Ошибка отправки команды в очередь");
             } else {
+                // Для reset_energy — разрешаем backstep на конкретном устройстве
                 if (device == "power" && cmdCode == CMD_RESET_ENERGY) {
-                    allowPowerEnergyBackstep = true;
-                    Serial.println("[Web] Разрешен одноразовый откат energy после reset_energy");
+                    for (int i = 0; i < MAX_POWER_DEVICES; i++) {
+                        if (powerDevices[i].valid &&
+                            (targetId == 0 || powerDevices[i].deviceId == targetId)) {
+                            powerDevices[i].allowEnergyBackstep = true;
+                            Serial.printf("[Web] allowEnergyBackstep=true для 0x%04X\n",
+                                          powerDevices[i].deviceId);
+                        }
+                    }
                 }
-                Serial.printf("[Web] Команда 0x%02X добавлена в очередь для %s\n", 
-                           cmdCode, device.c_str());
+                Serial.printf("[Web] Команда 0x%02X -> очередь (%s 0x%04X)\n",
+                              cmdCode, device.c_str(), targetId);
             }
         }
     }
-    
-    // Перенаправляем обратно на главную страницу
+
     server.sendHeader("Location", "/");
     server.send(302, "text/plain", "");
 }
@@ -2045,79 +1858,53 @@ void handleApi() {
     system["mqtt"] = mqtt_client.connected() ? "connected" : "disconnected";
     system["uptime"] = millis() / 1000;
     
-    // Метеоданные
+    // Метеодатчики (массив)
+    JsonArray meteoArr = doc.createNestedArray("meteo");
     if (xSemaphoreTake(meteoDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        JsonObject meteo = doc.createNestedObject("meteo");
-        
-        if (lastMeteoData.valid) {
-            meteo["deviceId"] = lastMeteoData.deviceId;
-            meteo["timestamp"] = lastMeteoData.timestamp;
-            meteo["temperature1"] = lastMeteoData.temperature1;
-            meteo["temperature2"] = lastMeteoData.temperature2;
-            meteo["humidity"] = lastMeteoData.humidity;
-            meteo["pressure"] = lastMeteoData.pressure;
-            meteo["battery"] = lastMeteoData.battery;
-            
-            char flagsHex[8];
-            snprintf(flagsHex, sizeof(flagsHex), "0x%02X", lastMeteoData.flags);
-            meteo["flags"] = flagsHex;
-            
-            meteo["rssi"] = lastMeteoData.rssi;
-            
-            char cmdHex[8];
-            snprintf(cmdHex, sizeof(cmdHex), "0x%02X", pendingMeteoCmd.cmdCode);
-            meteo["pendingCmd"] = cmdHex;
+        for (int i = 0; i < MAX_METEO_DEVICES; i++) {
+            if (!meteoDevices[i].valid) continue;
+            MeteoDeviceSlot& d = meteoDevices[i];
+            JsonObject m = meteoArr.createNestedObject();
+            char hex[8]; snprintf(hex, sizeof(hex), "0x%04X", d.deviceId);
+            m["deviceId"]     = hex;
+            m["timestamp"]    = d.timestamp;
+            m["temperature1"] = d.temperature1;
+            m["temperature2"] = d.temperature2;
+            m["humidity"]     = d.humidity;
+            m["pressure"]     = d.pressure;
+            m["battery"]      = d.battery;
+            m["rssi"]         = d.rssi;
+            char fh[8]; snprintf(fh, sizeof(fh), "0x%02X", d.flags);
+            m["flags"]        = fh;
         }
-        
         xSemaphoreGive(meteoDataMutex);
     }
-    
-    // Данные электросети
+
+    // Датчики электросети (массив)
+    JsonArray powerArr = doc.createNestedArray("power");
     if (xSemaphoreTake(powerDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        JsonObject power = doc.createNestedObject("power");
-        
-        if (lastPowerData.valid) {
-            power["deviceId"] = lastPowerData.deviceId;
-            power["timestamp"] = lastPowerData.timestamp;
-            power["frequency"] = lastPowerData.frequency;
-            
-            // Фаза 1
-            JsonObject phase1 = power.createNestedObject("phase1");
-            phase1["voltage"] = lastPowerData.voltage[0];
-            phase1["current"] = lastPowerData.current[0];
-            phase1["power"] = lastPowerData.power[0];
-            phase1["energy"] = lastPowerData.energy[0];
-            phase1["powerFactor"] = lastPowerData.powerFactor[0];
-            
-            // Фаза 2
-            JsonObject phase2 = power.createNestedObject("phase2");
-            phase2["voltage"] = lastPowerData.voltage[1];
-            phase2["current"] = lastPowerData.current[1];
-            phase2["power"] = lastPowerData.power[1];
-            phase2["energy"] = lastPowerData.energy[1];
-            phase2["powerFactor"] = lastPowerData.powerFactor[1];
-            
-            // Фаза 3
-            JsonObject phase3 = power.createNestedObject("phase3");
-            phase3["voltage"] = lastPowerData.voltage[2];
-            phase3["current"] = lastPowerData.current[2];
-            phase3["power"] = lastPowerData.power[2];
-            phase3["energy"] = lastPowerData.energy[2];
-            phase3["powerFactor"] = lastPowerData.powerFactor[2];
-            
-            power["battery"] = lastPowerData.battery;
-            
-            char flagsHex[8];
-            snprintf(flagsHex, sizeof(flagsHex), "0x%02X", lastPowerData.flags);
-            power["flags"] = flagsHex;
-            
-            power["rssi"] = lastPowerData.rssi;
-            
-            char cmdHex[8];
-            snprintf(cmdHex, sizeof(cmdHex), "0x%02X", pendingPowerCmd.cmdCode);
-            power["pendingCmd"] = cmdHex;
+        for (int i = 0; i < MAX_POWER_DEVICES; i++) {
+            if (!powerDevices[i].valid) continue;
+            PowerDeviceSlot& d = powerDevices[i];
+            JsonObject pw = powerArr.createNestedObject();
+            char hex[8]; snprintf(hex, sizeof(hex), "0x%04X", d.deviceId);
+            pw["deviceId"]   = hex;
+            pw["timestamp"]  = d.timestamp;
+            pw["frequency"]  = d.frequency;
+            pw["battery"]    = d.battery;
+            pw["rssi"]       = d.rssi;
+            char fh[8]; snprintf(fh, sizeof(fh), "0x%02X", d.flags);
+            pw["flags"]      = fh;
+            const char* phName[3] = {"phase1","phase2","phase3"};
+            for (int ph = 0; ph < 3; ph++) {
+                JsonObject p = pw.createNestedObject(phName[ph]);
+                p["voltage"]     = d.voltage[ph];
+                p["current"]     = d.current[ph];
+                p["power"]       = d.power[ph];
+                p["energy"]      = d.energy[ph];
+                p["powerFactor"] = d.powerFactor[ph];
+            }
         }
-        
         xSemaphoreGive(powerDataMutex);
     }
     
@@ -2136,135 +1923,100 @@ void handleApi() {
 
 // ==================== ФУНКЦИИ ДЛЯ ХРАНЕНИЯ ДАННЫХ В NVS ====================
 
-// Сохранение последних данных в NVS для восстановления после перезагрузки
+// Сохранение данных в NVS (все слоты, ключи ≤15 символов)
 void saveDataToNVS() {
-    nvs_handle_t nvsHandle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvsHandle);
-    
-    if (err != ESP_OK) {
-        Serial.printf("[NVS] Ошибка открытия хранилища: %d\n", err);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        Serial.println("[NVS] Ошибка открытия для записи");
         return;
     }
-    
-    // Сохраняем статус валидности данных
-    err = nvs_set_u8(nvsHandle, "meteo_valid", lastMeteoData.valid ? 1 : 0);
-    err = nvs_set_u8(nvsHandle, "power_valid", lastPowerData.valid ? 1 : 0);
-    
-    // Если метеоданные валидны, сохраняем их
-    if (lastMeteoData.valid) {
-        err = nvs_set_u16(nvsHandle, "meteo_id", lastMeteoData.deviceId);
-        err = nvs_set_u32(nvsHandle, "meteo_time", lastMeteoData.timestamp);
-        
-        // Для float используем u32 с копированием битов
-        uint32_t temp1, temp2, humidity, pressure;
-        memcpy(&temp1, &lastMeteoData.temperature1, sizeof(float));
-        memcpy(&temp2, &lastMeteoData.temperature2, sizeof(float));
-        memcpy(&humidity, &lastMeteoData.humidity, sizeof(float));
-        memcpy(&pressure, &lastMeteoData.pressure, sizeof(float));
-        
-        err = nvs_set_u32(nvsHandle, "meteo_temp1", temp1);
-        err = nvs_set_u32(nvsHandle, "meteo_temp2", temp2);
-        err = nvs_set_u32(nvsHandle, "meteo_hum", humidity);
-        err = nvs_set_u32(nvsHandle, "meteo_pres", pressure);
-        err = nvs_set_u8(nvsHandle, "meteo_bat", lastMeteoData.battery);
-        err = nvs_set_u8(nvsHandle, "meteo_flags", lastMeteoData.flags);
-        err = nvs_set_i16(nvsHandle, "meteo_rssi", lastMeteoData.rssi);
+    char key[16];
+    // Метеодатчики
+    for (int i = 0; i < MAX_METEO_DEVICES; i++) {
+        MeteoDeviceSlot& d = meteoDevices[i];
+        snprintf(key, sizeof(key), "mt%d_v", i);  nvs_set_u8(h, key, d.valid ? 1 : 0);
+        if (!d.valid) continue;
+        uint32_t t1, t2, hum, prs;
+        memcpy(&t1, &d.temperature1, 4); memcpy(&t2, &d.temperature2, 4);
+        memcpy(&hum, &d.humidity, 4);    memcpy(&prs, &d.pressure, 4);
+        snprintf(key, sizeof(key), "mt%d_id", i);   nvs_set_u16(h, key, d.deviceId);
+        snprintf(key, sizeof(key), "mt%d_ts", i);   nvs_set_u32(h, key, d.timestamp);
+        snprintf(key, sizeof(key), "mt%d_t1", i);   nvs_set_u32(h, key, t1);
+        snprintf(key, sizeof(key), "mt%d_t2", i);   nvs_set_u32(h, key, t2);
+        snprintf(key, sizeof(key), "mt%d_hum", i);  nvs_set_u32(h, key, hum);
+        snprintf(key, sizeof(key), "mt%d_prs", i);  nvs_set_u32(h, key, prs);
+        snprintf(key, sizeof(key), "mt%d_bat", i);  nvs_set_u8(h,  key, d.battery);
+        snprintf(key, sizeof(key), "mt%d_flg", i);  nvs_set_u8(h,  key, d.flags);
+        snprintf(key, sizeof(key), "mt%d_rss", i);  nvs_set_i16(h, key, d.rssi);
     }
-    
-    // Если данные электросети валидны, сохраняем их
-    if (lastPowerData.valid) {
-        err = nvs_set_u16(nvsHandle, "power_id", lastPowerData.deviceId);
-        err = nvs_set_u32(nvsHandle, "power_time", lastPowerData.timestamp);
-        
-        // Сохраняем только частоту и общие параметры - остальное займет слишком много места в NVS
-        uint32_t frequency;
-        memcpy(&frequency, &lastPowerData.frequency, sizeof(float));
-        err = nvs_set_u32(nvsHandle, "power_freq", frequency);
-        err = nvs_set_u8(nvsHandle, "power_bat", lastPowerData.battery);
-        err = nvs_set_u8(nvsHandle, "power_flags", lastPowerData.flags);
-        err = nvs_set_i16(nvsHandle, "power_rssi", lastPowerData.rssi);
+    // Датчики электросети
+    for (int i = 0; i < MAX_POWER_DEVICES; i++) {
+        PowerDeviceSlot& d = powerDevices[i];
+        snprintf(key, sizeof(key), "pw%d_v", i);   nvs_set_u8(h, key, d.valid ? 1 : 0);
+        if (!d.valid) continue;
+        uint32_t freq;
+        memcpy(&freq, &d.frequency, 4);
+        snprintf(key, sizeof(key), "pw%d_id", i);   nvs_set_u16(h, key, d.deviceId);
+        snprintf(key, sizeof(key), "pw%d_ts", i);   nvs_set_u32(h, key, d.timestamp);
+        snprintf(key, sizeof(key), "pw%d_frq", i);  nvs_set_u32(h, key, freq);
+        snprintf(key, sizeof(key), "pw%d_bat", i);  nvs_set_u8(h,  key, d.battery);
+        snprintf(key, sizeof(key), "pw%d_flg", i);  nvs_set_u8(h,  key, d.flags);
+        snprintf(key, sizeof(key), "pw%d_rss", i);  nvs_set_i16(h, key, d.rssi);
     }
-    
-    // Сохраняем изменения
-    err = nvs_commit(nvsHandle);
-    if (err != ESP_OK) {
-        Serial.printf("[NVS] Ошибка сохранения данных: %d\n", err);
-    } else {
-        Serial.println("[NVS] Данные успешно сохранены");
-    }
-    
-    nvs_close(nvsHandle);
+    if (nvs_commit(h) == ESP_OK) Serial.println("[NVS] Данные сохранены");
+    else Serial.println("[NVS] Ошибка commit");
+    nvs_close(h);
 }
 
 // Загрузка данных из NVS после перезагрузки
 void loadDataFromNVS() {
-    nvs_handle_t nvsHandle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvsHandle);
-    
-    if (err != ESP_OK) {
-        Serial.printf("[NVS] Ошибка открытия хранилища для чтения: %d\n", err);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        Serial.println("[NVS] Нет сохранённых данных");
         return;
     }
-    
-    // Проверяем валидность сохраненных метеоданных
-    uint8_t meteoValid = 0;
-    err = nvs_get_u8(nvsHandle, "meteo_valid", &meteoValid);
-    
-    if (err == ESP_OK && meteoValid == 1) {
-        // Загружаем метеоданные
-        err = nvs_get_u16(nvsHandle, "meteo_id", &lastMeteoData.deviceId);
-        err = nvs_get_u32(nvsHandle, "meteo_time", &lastMeteoData.timestamp);
-        
-        uint32_t temp1, temp2, humidity, pressure;
-        err = nvs_get_u32(nvsHandle, "meteo_temp1", &temp1);
-        err = nvs_get_u32(nvsHandle, "meteo_temp2", &temp2);
-        err = nvs_get_u32(nvsHandle, "meteo_hum", &humidity);
-        err = nvs_get_u32(nvsHandle, "meteo_pres", &pressure);
-        
-        memcpy(&lastMeteoData.temperature1, &temp1, sizeof(float));
-        memcpy(&lastMeteoData.temperature2, &temp2, sizeof(float));
-        memcpy(&lastMeteoData.humidity, &humidity, sizeof(float));
-        memcpy(&lastMeteoData.pressure, &pressure, sizeof(float));
-        
-        err = nvs_get_u8(nvsHandle, "meteo_bat", &lastMeteoData.battery);
-        err = nvs_get_u8(nvsHandle, "meteo_flags", &lastMeteoData.flags);
-        err = nvs_get_i16(nvsHandle, "meteo_rssi", &lastMeteoData.rssi);
-        
-        lastMeteoData.valid = true;
-        Serial.println("[NVS] Метеоданные загружены из хранилища");
+    char key[16];
+    // Метеодатчики
+    for (int i = 0; i < MAX_METEO_DEVICES; i++) {
+        uint8_t v = 0;
+        snprintf(key, sizeof(key), "mt%d_v", i);
+        if (nvs_get_u8(h, key, &v) != ESP_OK || v == 0) continue;
+        MeteoDeviceSlot& d = meteoDevices[i];
+        memset(&d, 0, sizeof(MeteoDeviceSlot));
+        snprintf(key, sizeof(key), "mt%d_id", i);   nvs_get_u16(h, key, &d.deviceId);
+        snprintf(key, sizeof(key), "mt%d_ts", i);   nvs_get_u32(h, key, &d.timestamp);
+        uint32_t t1=0,t2=0,hum=0,prs=0;
+        snprintf(key, sizeof(key), "mt%d_t1", i);   nvs_get_u32(h, key, &t1);
+        snprintf(key, sizeof(key), "mt%d_t2", i);   nvs_get_u32(h, key, &t2);
+        snprintf(key, sizeof(key), "mt%d_hum", i);  nvs_get_u32(h, key, &hum);
+        snprintf(key, sizeof(key), "mt%d_prs", i);  nvs_get_u32(h, key, &prs);
+        memcpy(&d.temperature1, &t1, 4); memcpy(&d.temperature2, &t2, 4);
+        memcpy(&d.humidity, &hum, 4);    memcpy(&d.pressure, &prs, 4);
+        snprintf(key, sizeof(key), "mt%d_bat", i);  nvs_get_u8(h,  key, &d.battery);
+        snprintf(key, sizeof(key), "mt%d_flg", i);  nvs_get_u8(h,  key, &d.flags);
+        snprintf(key, sizeof(key), "mt%d_rss", i);  nvs_get_i16(h, key, &d.rssi);
+        d.valid = true;
+        Serial.printf("[NVS] Метеодатчик %d (0x%04X) загружен\n", i, d.deviceId);
     }
-    
-    // Проверяем валидность сохраненных данных электросети
-    uint8_t powerValid = 0;
-    err = nvs_get_u8(nvsHandle, "power_valid", &powerValid);
-    
-    if (err == ESP_OK && powerValid == 1) {
-        // Загружаем данные электросети (только основные)
-        err = nvs_get_u16(nvsHandle, "power_id", &lastPowerData.deviceId);
-        err = nvs_get_u32(nvsHandle, "power_time", &lastPowerData.timestamp);
-        
-        uint32_t frequency;
-        err = nvs_get_u32(nvsHandle, "power_freq", &frequency);
-        memcpy(&lastPowerData.frequency, &frequency, sizeof(float));
-        
-        err = nvs_get_u8(nvsHandle, "power_bat", &lastPowerData.battery);
-        err = nvs_get_u8(nvsHandle, "power_flags", &lastPowerData.flags);
-        err = nvs_get_i16(nvsHandle, "power_rssi", &lastPowerData.rssi);
-        
-        // Инициализируем остальные значения нулями
-        for (int i = 0; i < 3; i++) {
-            lastPowerData.voltage[i] = 0;
-            lastPowerData.current[i] = 0;
-            lastPowerData.power[i] = 0;
-            lastPowerData.energy[i] = 0;
-            lastPowerData.powerFactor[i] = 0;
-        }
-        
-        lastPowerData.valid = true;
-        Serial.println("[NVS] Основные данные электросети загружены из хранилища");
+    // Датчики электросети
+    for (int i = 0; i < MAX_POWER_DEVICES; i++) {
+        uint8_t v = 0;
+        snprintf(key, sizeof(key), "pw%d_v", i);
+        if (nvs_get_u8(h, key, &v) != ESP_OK || v == 0) continue;
+        PowerDeviceSlot& d = powerDevices[i];
+        memset(&d, 0, sizeof(PowerDeviceSlot));
+        snprintf(key, sizeof(key), "pw%d_id", i);   nvs_get_u16(h, key, &d.deviceId);
+        snprintf(key, sizeof(key), "pw%d_ts", i);   nvs_get_u32(h, key, &d.timestamp);
+        uint32_t freq = 0;
+        snprintf(key, sizeof(key), "pw%d_frq", i);  nvs_get_u32(h, key, &freq);
+        memcpy(&d.frequency, &freq, 4);
+        snprintf(key, sizeof(key), "pw%d_bat", i);  nvs_get_u8(h,  key, &d.battery);
+        snprintf(key, sizeof(key), "pw%d_flg", i);  nvs_get_u8(h,  key, &d.flags);
+        snprintf(key, sizeof(key), "pw%d_rss", i);  nvs_get_i16(h, key, &d.rssi);
+        d.valid = true;
+        Serial.printf("[NVS] Датчик сети %d (0x%04X) загружен\n", i, d.deviceId);
     }
-    
-    nvs_close(nvsHandle);
+    nvs_close(h);
 }
 
 // ==================== МОНИТОРИНГ СИСТЕМЫ ====================
